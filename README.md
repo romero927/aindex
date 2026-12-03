@@ -43,15 +43,29 @@ The index lives in `.symdex/` at the root. That folder contains its own `.gitign
 
 ## Use with coding agents (MCP)
 
-`symdex serve` speaks the [Model Context Protocol](https://modelcontextprotocol.io) over stdio, so an agent can ask "where is this defined?" or "what calls this?" instead of grepping.
+`symdex serve` speaks the [Model Context Protocol](https://modelcontextprotocol.io) over stdio, so an agent can ask "where is this defined?" or "what calls this?" instead of grepping. Both clients below start the server in the project folder, so no `--root` is needed. Tested with Claude Code 2.1 and Codex CLI 0.169.
 
-For Claude Code, run this once in the repo:
+**Claude Code**
 
 ```sh
-claude mcp add symdex -- symdex serve
+claude mcp add --scope user symdex -- symdex serve
 ```
 
-Other MCP clients take the equivalent config:
+**Codex**
+
+```sh
+codex mcp add symdex -- symdex serve
+```
+
+or in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.symdex]
+command = "symdex"
+args = ["serve"]
+```
+
+**Other clients**
 
 ```json
 {
@@ -60,6 +74,10 @@ Other MCP clients take the equivalent config:
   }
 }
 ```
+
+If the client can't find `symdex`, use the full path (`~/.cargo/bin/symdex` after `cargo install`).
+
+Every tool is marked read-only (`readOnlyHint`), so clients that auto-approve read-only tools, Codex among them, run it without prompting. The only thing it writes is its own `.symdex/` cache.
 
 | Tool | Arguments | Returns |
 |---|---|---|
@@ -72,7 +90,21 @@ Results are plain text lines to keep them cheap in a model's context. Lists are 
 
 ## Languages
 
-Go and Rust so far. Adding a language takes one grammar crate and one entry in [`src/lang.rs`](src/lang.rs). Definitions and references come from each grammar's own `tags.scm` query.
+| Language | Extensions | Tags query |
+|---|---|---|
+| Go | `.go` | upstream |
+| Rust | `.rs` | upstream |
+| JavaScript | `.js` `.jsx` `.mjs` `.cjs` | upstream |
+| TypeScript | `.ts` `.tsx` `.mts` `.cts` | upstream JS + TS |
+| Python | `.py` `.pyi` | upstream |
+| C | `.c` | [`queries/c.scm`](queries/c.scm) |
+| C++ | `.cpp` `.cc` `.cxx` `.h` `.hpp` `.hh` `.hxx` | [`queries/cpp.scm`](queries/cpp.scm) |
+| Java | `.java` | upstream + [`queries/java-extra.scm`](queries/java-extra.scm) |
+| C# | `.cs` | upstream + [`queries/csharp-extra.scm`](queries/csharp-extra.scm) |
+
+Definitions and references come from each grammar's `tags.scm` query. The upstream C and C++ queries find no references and tag only a function's name rather than its whole body, so symdex ships its own. Java and C# get extra patterns for constructors, enums, records, structs and properties. `.h` files are parsed as C++, which also handles plain C headers.
+
+Adding a language takes one grammar crate and one entry in [`src/lang.rs`](src/lang.rs). Each query is compiled the first time a file of that language is seen, so a repo only pays startup cost for the languages it contains.
 
 ## How it works
 
@@ -87,7 +119,8 @@ Matching is by name, not by type resolution. Two functions named `Load` in diffe
 
 ## Roadmap
 
-- [ ] More languages: TypeScript, Python, C++
+- [x] JavaScript/TypeScript, Python, C/C++, Java, C#
+- [ ] Svelte/Vue (script blocks via injections)
 - [x] `symdex serve`: the same queries as an MCP server for coding agents
 - [ ] `--watch` mode using `notify`
 - [ ] Package/module-aware reference matching to cut false positives

@@ -1,44 +1,129 @@
 //! Language registry: maps file extensions to a tree-sitter grammar and tags query.
 //!
-//! To add a language: add its grammar crate to Cargo.toml, then add an entry to `LANGS`.
+//! To add a language: add its grammar crate to Cargo.toml, then add an entry in `build`.
+//! Most grammars ship a usable `TAGS_QUERY`; where one is missing patterns we append our own
+//! from `queries/`, and for C/C++ we replace it outright (see `queries/c.scm`).
 
 use std::path::Path;
 use std::sync::OnceLock;
 
+use tree_sitter::Language;
 use tree_sitter_tags::TagsConfiguration;
 
 pub struct Lang {
     pub name: &'static str,
     pub extensions: &'static [&'static str],
-    pub config: TagsConfiguration,
+    language: Language,
+    query: String,
+    /// Compiled on first use: query compilation dominates startup, so a repo only pays for
+    /// the languages it actually contains.
+    config: OnceLock<TagsConfiguration>,
+}
+
+impl Lang {
+    pub fn config(&self) -> &TagsConfiguration {
+        self.config.get_or_init(|| {
+            TagsConfiguration::new(self.language.clone(), &self.query, "")
+                .unwrap_or_else(|e| panic!("invalid tags query for {}: {e}", self.name))
+        })
+    }
+}
+
+fn lang(
+    name: &'static str,
+    extensions: &'static [&'static str],
+    language: Language,
+    queries: &[&str],
+) -> Lang {
+    Lang {
+        name,
+        extensions,
+        language,
+        query: queries.join("\n"),
+        config: OnceLock::new(),
+    }
 }
 
 fn build() -> Vec<Lang> {
+    // TypeScript's tags.scm only covers TS-specific syntax; it is meant to sit on top of JS's.
+    let ts = [
+        tree_sitter_javascript::TAGS_QUERY,
+        tree_sitter_typescript::TAGS_QUERY,
+    ];
+    // Upstream C# tags.scm ends with a pattern using an invalid `@module` capture; drop it.
+    let csharp: String = tree_sitter_c_sharp::TAGS_QUERY
+        .lines()
+        .filter(|l| !l.trim_end().ends_with(" @module"))
+        .collect::<Vec<_>>()
+        .join("\n");
     vec![
-        Lang {
-            name: "go",
-            extensions: &["go"],
-            config: TagsConfiguration::new(
-                tree_sitter_go::LANGUAGE.into(),
-                tree_sitter_go::TAGS_QUERY,
-                "",
-            )
-            .expect("go tags query"),
-        },
-        Lang {
-            name: "rust",
-            extensions: &["rs"],
-            config: TagsConfiguration::new(
-                tree_sitter_rust::LANGUAGE.into(),
-                tree_sitter_rust::TAGS_QUERY,
-                "",
-            )
-            .expect("rust tags query"),
-        },
+        lang(
+            "go",
+            &["go"],
+            tree_sitter_go::LANGUAGE.into(),
+            &[tree_sitter_go::TAGS_QUERY],
+        ),
+        lang(
+            "rust",
+            &["rs"],
+            tree_sitter_rust::LANGUAGE.into(),
+            &[tree_sitter_rust::TAGS_QUERY],
+        ),
+        lang(
+            "javascript",
+            &["js", "jsx", "mjs", "cjs"],
+            tree_sitter_javascript::LANGUAGE.into(),
+            &[tree_sitter_javascript::TAGS_QUERY],
+        ),
+        lang(
+            "typescript",
+            &["ts", "mts", "cts"],
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            &ts,
+        ),
+        lang(
+            "tsx",
+            &["tsx"],
+            tree_sitter_typescript::LANGUAGE_TSX.into(),
+            &ts,
+        ),
+        lang(
+            "python",
+            &["py", "pyi"],
+            tree_sitter_python::LANGUAGE.into(),
+            &[tree_sitter_python::TAGS_QUERY],
+        ),
+        lang(
+            "c",
+            &["c"],
+            tree_sitter_c::LANGUAGE.into(),
+            &[include_str!("../queries/c.scm")],
+        ),
+        lang(
+            "cpp",
+            &["cpp", "cc", "cxx", "c++", "h", "hpp", "hh", "hxx"],
+            tree_sitter_cpp::LANGUAGE.into(),
+            &[include_str!("../queries/cpp.scm")],
+        ),
+        lang(
+            "java",
+            &["java"],
+            tree_sitter_java::LANGUAGE.into(),
+            &[
+                tree_sitter_java::TAGS_QUERY,
+                include_str!("../queries/java-extra.scm"),
+            ],
+        ),
+        lang(
+            "csharp",
+            &["cs"],
+            tree_sitter_c_sharp::LANGUAGE.into(),
+            &[&csharp, include_str!("../queries/csharp-extra.scm")],
+        ),
     ]
 }
 
-/// All supported languages. Built once; `TagsConfiguration` is `Sync`, so threads share it.
+/// All supported languages. Built once and shared across threads.
 pub fn all() -> &'static [Lang] {
     static LANGS: OnceLock<Vec<Lang>> = OnceLock::new();
     LANGS.get_or_init(build)
@@ -47,4 +132,183 @@ pub fn all() -> &'static [Lang] {
 pub fn for_path(path: &Path) -> Option<&'static Lang> {
     let ext = path.extension()?.to_str()?;
     all().iter().find(|l| l.extensions.contains(&ext))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use tree_sitter_tags::TagsContext;
+
+    use crate::index::{Role, Symbol, extract};
+
+    #[test]
+    fn every_query_compiles() {
+        // Panics with the language name if any tags query is invalid for its grammar.
+        assert_eq!(super::all().len(), 10);
+        for lang in super::all() {
+            lang.config();
+        }
+    }
+
+    fn symbols(file: &str, src: &str) -> Vec<Symbol> {
+        let lang = super::for_path(Path::new(file)).unwrap_or_else(|| panic!("no lang for {file}"));
+        extract(&mut TagsContext::new(), lang, src.as_bytes())
+    }
+
+    /// `helper` is defined over lines 2..=4 and called on line 7, in every language.
+    fn check(file: &str, src: &str) {
+        let syms = symbols(file, src);
+        let def = syms
+            .iter()
+            .find(|s| s.name == "helper" && s.role == Role::Def)
+            .unwrap_or_else(|| panic!("{file}: no def of helper in {syms:#?}"));
+        assert_eq!(def.line, 2, "{file}: def line");
+        assert_eq!((def.start_line, def.end_line), (2, 4), "{file}: def span");
+        assert!(
+            syms.iter()
+                .any(|s| s.name == "helper" && s.role == Role::Ref && s.line == 7),
+            "{file}: no call on line 7 in {syms:#?}"
+        );
+    }
+
+    #[test]
+    fn javascript() {
+        check(
+            "a.js",
+            "// x\nfunction helper(a) {\n  return a;\n}\n\nfunction main() {\n  helper(1);\n}\n",
+        );
+        check(
+            "a.jsx",
+            "// x\nconst helper = (a) => {\n  return <div>{a}</div>;\n};\n\nfunction App() {\n  return helper(1);\n}\n",
+        );
+        check(
+            "a.js",
+            "class A {\n  helper(a) {\n    return a;\n  }\n\n  run() {\n    this.helper(1);\n  }\n}\n",
+        );
+    }
+
+    #[test]
+    fn typescript() {
+        check(
+            "a.ts",
+            "// x\nfunction helper(a: number): number {\n  return a;\n}\n\nexport function main(): void {\n  helper(1);\n}\n",
+        );
+        check(
+            "a.tsx",
+            "// x\nexport function helper(a: string) {\n  return <b>{a}</b>;\n}\n\nexport const App = () => {\n  return helper(\"x\");\n};\n",
+        );
+        let syms = symbols(
+            "a.ts",
+            "interface Shape {\n  area(): number;\n}\nlet s: Shape;\n",
+        );
+        assert!(
+            syms.iter()
+                .any(|s| s.name == "Shape" && s.role == Role::Def && s.kind == "interface")
+        );
+        assert!(
+            syms.iter()
+                .any(|s| s.name == "Shape" && s.role == Role::Ref && s.line == 4)
+        );
+    }
+
+    #[test]
+    fn python() {
+        check(
+            "a.py",
+            "# x\ndef helper(a):\n    b = a\n    return b\n\ndef main():\n    helper(1)\n",
+        );
+        check(
+            "a.py",
+            "class A:\n    def helper(self):\n        x = 1\n        return x\n\n    def run(self):\n        self.helper()\n",
+        );
+    }
+
+    #[test]
+    fn c() {
+        check(
+            "a.c",
+            "// x\nint helper(int a) {\n    return a;\n}\n\nint main(void) {\n    return helper(1);\n}\n",
+        );
+        let syms = symbols("a.c", "struct point { int x; };\nint helper(int a);\n");
+        assert!(
+            syms.iter()
+                .any(|s| s.name == "point" && s.role == Role::Def)
+        );
+        assert!(
+            syms.iter()
+                .any(|s| s.name == "helper" && s.role == Role::Def && s.line == 2)
+        );
+    }
+
+    #[test]
+    fn cpp() {
+        check(
+            "a.cpp",
+            "// x\nint helper(int a) {\n    return a;\n}\n\nint main() {\n    return helper(1);\n}\n",
+        );
+        check(
+            "a.cpp",
+            "// x\nvoid Widget::helper() {\n    draw();\n}\n\nvoid Widget::run() {\n    this->helper();\n}\n",
+        );
+        check(
+            "a.cpp",
+            "// x\nstd::string& helper() {\n    return s;\n}\n\nint main() {\n    ns::helper();\n}\n",
+        );
+        let syms = symbols(
+            "a.h",
+            "namespace app {\nclass MainWindow : public QMainWindow {\n    void helper();\n};\n}\n",
+        );
+        for (name, kind) in [
+            ("app", "module"),
+            ("MainWindow", "class"),
+            ("helper", "method"),
+        ] {
+            assert!(
+                syms.iter()
+                    .any(|s| s.name == name && s.role == Role::Def && s.kind == kind),
+                "{name} {kind} in {syms:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn java() {
+        check(
+            "A.java",
+            "class A {\n  int helper(int a) {\n    return a;\n  }\n\n  void run() {\n    helper(1);\n  }\n}\n",
+        );
+        let syms = symbols(
+            "A.java",
+            "enum Color { RED }\nrecord P(int x) {}\nclass B { B() {} }\n",
+        );
+        for name in ["Color", "P", "B"] {
+            assert!(
+                syms.iter().any(|s| s.name == name && s.role == Role::Def),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn csharp() {
+        check(
+            "A.cs",
+            "class A {\n  int helper(int a) {\n    return a;\n  }\n\n  void Run() {\n    helper(1);\n  }\n}\n",
+        );
+        check(
+            "A.cs",
+            "class A {\n  static int helper(int a) {\n    return a;\n  }\n\n  void Run() {\n    A.helper(1);\n  }\n}\n",
+        );
+        let syms = symbols(
+            "A.cs",
+            "namespace N {\n  struct S {}\n  enum E { X }\n  class C { int P { get; set; } }\n}\n",
+        );
+        for name in ["N", "S", "E", "C", "P"] {
+            assert!(
+                syms.iter().any(|s| s.name == name && s.role == Role::Def),
+                "{name}"
+            );
+        }
+    }
 }

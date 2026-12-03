@@ -99,6 +99,10 @@ fn tools_answer_queries() {
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
     names.sort();
+    for t in tools["tools"].as_array().unwrap() {
+        // Clients such as Codex only auto-approve tools that declare themselves read-only.
+        assert_eq!(t["annotations"]["readOnlyHint"], true, "{t}");
+    }
     assert_eq!(
         names,
         [

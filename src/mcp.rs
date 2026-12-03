@@ -100,7 +100,13 @@ fn limited(hits: Vec<query::Hit>, limit: Option<usize>, empty: &str) -> String {
 #[tool_router]
 impl Symdex {
     #[tool(
-        description = "Find where a symbol (function, method, type, etc.) is defined. Returns `path:line:col  kind  name` lines. Exact name match."
+        description = "Find where a symbol (function, method, type, etc.) is defined. Returns `path:line:col  kind  name` lines. Exact name match.",
+        annotations(
+            title = "Find definition",
+            read_only_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn find_definition(
         &self,
@@ -117,7 +123,13 @@ impl Symdex {
     }
 
     #[tool(
-        description = "Find references to a symbol: call sites and type uses. Returns `path:line:col  kind  name` lines. Matches by name only, so same-named symbols in different packages are merged."
+        description = "Find references to a symbol: call sites and type uses. Returns `path:line:col  kind  name` lines. Matches by name only, so same-named symbols in different packages are merged.",
+        annotations(
+            title = "Find references",
+            read_only_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn find_references(
         &self,
@@ -133,7 +145,15 @@ impl Symdex {
         .await
     }
 
-    #[tool(description = "List the definitions in one file, in order, with line numbers.")]
+    #[tool(
+        description = "List the definitions in one file, in order, with line numbers.",
+        annotations(
+            title = "File outline",
+            read_only_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn file_outline(
         &self,
         Parameters(args): Parameters<FileArgs>,
@@ -150,7 +170,13 @@ impl Symdex {
     }
 
     #[tool(
-        description = "List definitions changed in the working tree since a git revision (default HEAD), each with every reference to it, the definition that reference sits in, and whether the diff also changed it. Use it to find callers that may need updating after an edit."
+        description = "List definitions changed in the working tree since a git revision (default HEAD), each with every reference to it, the definition that reference sits in, and whether the diff also changed it. Use it to find callers that may need updating after an edit.",
+        annotations(
+            title = "Diff impact",
+            read_only_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn diff_impact(
         &self,

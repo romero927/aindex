@@ -175,8 +175,8 @@ impl Index {
     }
 }
 
-fn extract(ctx: &mut TagsContext, lang: &Lang, src: &[u8]) -> Vec<Symbol> {
-    let Ok((tags, _)) = ctx.generate_tags(&lang.config, src, None) else {
+pub(crate) fn extract(ctx: &mut TagsContext, lang: &Lang, src: &[u8]) -> Vec<Symbol> {
+    let Ok((tags, _)) = ctx.generate_tags(lang.config(), src, None) else {
         return Vec::new();
     };
     let line_starts = line_starts(src);
@@ -185,7 +185,7 @@ fn extract(ctx: &mut TagsContext, lang: &Lang, src: &[u8]) -> Vec<Symbol> {
         .filter(|t| t.range.start != usize::MAX) // tree-sitter-tags marks ignored tags this way
         .map(|t| Symbol {
             name: String::from_utf8_lossy(&src[t.name_range.clone()]).into_owned(),
-            kind: lang.config.syntax_type_name(t.syntax_type_id).to_string(),
+            kind: lang.config().syntax_type_name(t.syntax_type_id).to_string(),
             role: if t.is_definition {
                 Role::Def
             } else {
