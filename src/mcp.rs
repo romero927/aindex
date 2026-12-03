@@ -151,7 +151,11 @@ impl Symdex {
                 self.notes.attach(note, &mut text, true);
                 CallToolResult::error(vec![ContentBlock::text(text)])
             }
-            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))]),
+            // The index itself could not be built or loaded: nothing symdex says is reliable.
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
+                "symdex could not index this repository ({e:#}). Its answers are unavailable \
+                 until this is fixed; use grep/Read instead."
+            ))]),
         })
     }
 }
