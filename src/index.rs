@@ -595,7 +595,12 @@ pub(crate) fn extract(ctx: &mut TagsContext, lang: &Lang, src: &[u8]) -> Vec<Sym
             end_line: line_of(t.range.end.saturating_sub(1).max(t.range.start)),
             container: None,
             // The qualifier for defs (e.g. C++ `Widget::helper`) seeds the container below.
-            qualifier: qualifier_before(src, t.name_range.start),
+            // A destructured name's receiver is on the other side of `=`: unknown.
+            qualifier: if kind == "destructure" {
+                Some(String::new())
+            } else {
+                qualifier_before(src, t.name_range.start)
+            },
         });
     }
     assign_containers(lang, src, &mut syms);

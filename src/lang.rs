@@ -276,6 +276,42 @@ mod tests {
         );
     }
 
+    /// Issue #1: a method read as a value, not called, is still a reference.
+    #[test]
+    fn methods_read_as_values() {
+        let refs = |file: &str, src: &str, name: &str| -> Vec<(usize, String, Option<String>)> {
+            symbols(file, src)
+                .into_iter()
+                .filter(|s| s.name == name && s.role == Role::Ref)
+                .map(|s| (s.line, s.kind, s.qualifier))
+                .collect()
+        };
+        let js = "c.fetchThing();\n\
+                  assert.notCalled(c.fetchThing);\n\
+                  const fn = c.fetchThing;\n\
+                  const { fetchThing } = c;\n\
+                  g = c.fetchThing;\n\
+                  const { fetchThing: h } = c;\n";
+        let c = || Some("c".to_string());
+        let unknown = || Some(String::new());
+        let want = vec![
+            (1, "call".to_string(), c()),
+            (2, "value".to_string(), c()),
+            (3, "value".to_string(), c()),
+            (4, "destructure".to_string(), unknown()),
+            (5, "value".to_string(), c()),
+            (6, "destructure".to_string(), unknown()),
+        ];
+        assert_eq!(refs("a.js", js, "fetchThing"), want);
+        assert_eq!(refs("a.ts", js, "fetchThing"), want);
+        let go = "package p\nfunc f(w W) {\n\tregister(w.Run)\n\tg := w.Run\n\tg = w.Run\n}\n";
+        let lines: Vec<usize> = refs("a.go", go, "Run").iter().map(|r| r.0).collect();
+        assert_eq!(lines, [3, 4, 5]);
+        let py = "def f(self):\n    map(self.run, [])\n    g = self.run\n";
+        let lines: Vec<usize> = refs("a.py", py, "run").iter().map(|r| r.0).collect();
+        assert_eq!(lines, [2, 3]);
+    }
+
     #[test]
     fn python() {
         check(
