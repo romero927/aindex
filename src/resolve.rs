@@ -51,12 +51,33 @@ impl<'a> Targets<'a> {
     }
 }
 
+/// Languages whose names can refer to each other: a Rust `mod service` says nothing about
+/// `c.service.run()` in TypeScript.
+fn family(path: &str) -> &str {
+    let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
+    match ext {
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "tsx" | "svelte" | "vue" => "js",
+        "c" | "cpp" | "cc" | "cxx" | "c++" | "h" | "hpp" | "hh" | "hxx" => "c",
+        "pyi" => "py",
+        e => e,
+    }
+}
+
+/// Languages where a bare `name()` inside a class can call an inherited method.
+fn bare_calls_inherit(path: &str) -> bool {
+    matches!(family(path), "java" | "cs" | "c")
+}
+
 pub struct Resolver<'a> {
     idx: &'a Index,
-    /// Names of every class/struct/interface/... definition.
-    types: HashSet<&'a str>,
-    /// Names of every module/namespace/package definition.
-    modules: HashSet<&'a str>,
+    /// Names of every class/struct/interface/... definition, with the language families
+    /// that define them.
+    types: HashMap<&'a str, HashSet<&'a str>>,
+    /// Names of every module/namespace/package definition, likewise.
+    modules: HashMap<&'a str, HashSet<&'a str>>,
+    /// (container, name) of every member definition, to tell an inherited method (the
+    /// class doesn't define it) from an override.
+    members: HashSet<(&'a str, &'a str)>,
     /// Unexported Go types (`type validation struct`), by the directories (packages) that
     /// define them. They are invisible elsewhere, where the same word is usually a package
     /// name: `validation.ValidatePodSpec()`.
@@ -70,18 +91,22 @@ fn dir_of(path: &str) -> &str {
 
 impl<'a> Resolver<'a> {
     pub fn new(idx: &'a Index) -> Self {
-        let mut types = HashSet::new();
-        let mut modules = HashSet::new();
+        let mut types: HashMap<&str, HashSet<&str>> = HashMap::new();
+        let mut modules: HashMap<&str, HashSet<&str>> = HashMap::new();
+        let mut members = HashSet::new();
         let mut go_private: HashMap<&str, HashSet<&str>> = HashMap::new();
         for (path, f) in &idx.files {
             let go = path.ends_with(".go");
             for s in f.definitions() {
+                if let Some(c) = s.container {
+                    members.insert((c, s.name));
+                }
                 if go && is_type_kind(s.kind) && s.name.starts_with(|c: char| c.is_lowercase()) {
                     go_private.entry(s.name).or_default().insert(dir_of(path));
                 } else if is_type_kind(s.kind) {
-                    types.insert(s.name);
+                    types.entry(s.name).or_default().insert(family(path));
                 } else if matches!(s.kind, "module" | "namespace" | "package") {
-                    modules.insert(s.name);
+                    modules.entry(s.name).or_default().insert(family(path));
                 }
             }
         }
@@ -89,17 +114,32 @@ impl<'a> Resolver<'a> {
             idx,
             types,
             modules,
+            members,
             go_private,
         }
     }
 
     /// Whether `q`, used as a qualifier in `path`, names a type visible there.
     fn is_type(&self, path: &str, q: &str) -> bool {
-        self.types.contains(q)
+        self.types.get(q).is_some_and(|f| f.contains(family(path)))
             || self
                 .go_private
                 .get(q)
-                .is_some_and(|dirs| !path.ends_with(".go") || dirs.contains(dir_of(path)))
+                .is_some_and(|dirs| path.ends_with(".go") && dirs.contains(dir_of(path)))
+    }
+
+    /// Whether `q`, used as a qualifier in `path`, names a module in that language.
+    fn is_module(&self, path: &str, q: &str) -> bool {
+        self.modules
+            .get(q)
+            .is_some_and(|f| f.contains(family(path)))
+    }
+
+    /// Whether a reference to `name` through `self`/`this` (or, where `bare`, a bare call)
+    /// inside type `ctx` may reach a member of another type `ty`: only when `ctx` does not
+    /// define `name` itself, so it must be inherited, perhaps from `ty`.
+    fn inherits(&self, ctx: Option<&str>, name: &str) -> bool {
+        ctx.is_some_and(|c| !self.members.contains(&(c, name)))
     }
 
     /// The type that code at `line` of `path` belongs to, if any.
@@ -126,19 +166,30 @@ impl<'a> Resolver<'a> {
         match target {
             Some(ty) => match q {
                 Some(q) if q == ty => true,
-                Some(q) if SELF_WORDS.contains(&q) => self.context_type(path, r.line) == Some(ty),
+                Some(q) if SELF_WORDS.contains(&q) => {
+                    let ctx = self.context_type(path, r.line);
+                    ctx == Some(ty) || self.inherits(ctx, r.name)
+                }
                 Some(q) if SUPER_WORDS.contains(&q) => true,
                 // `a().b()`, `x[0].b()`: unknown receiver type.
                 Some("") => true,
-                // `Other::b()` / `ns::b()`: a different type or module.
-                Some(q) if self.is_type(path, q) || self.modules.contains(q) => false,
+                // `Child.b()` where `Child` doesn't define `b`: maybe inherited from `ty`.
+                Some(q) if self.is_type(path, q) => self.inherits(Some(q), r.name),
+                // `ns::b()`: a different module.
+                Some(q) if self.is_module(path, q) => false,
                 // `var.b()`: a variable of unknown type.
                 Some(_) => true,
-                // Bare `b()`: only a method call when inside the same type (Java, C#, C++).
-                None => self.context_type(path, r.line) == Some(ty),
+                // Bare `b()`: only a method call when inside the same type, or (Java, C#,
+                // C++) a subclass that inherits it.
+                None => {
+                    let ctx = self.context_type(path, r.line);
+                    ctx == Some(ty) || (bare_calls_inherit(path) && self.inherits(ctx, r.name))
+                }
             },
             None => match q {
                 None => true,
+                // Rust `super::b()` is a path to the parent module.
+                Some("super") if family(path) == "rs" => true,
                 Some(q) if SELF_WORDS.contains(&q) || SUPER_WORDS.contains(&q) => false,
                 Some("") => false,
                 // `SomeType::f()` is an associated function, not our free function.
@@ -154,21 +205,32 @@ impl<'a> Resolver<'a> {
         match r.qualifier {
             // Before receiver words: a type may itself be named `Me` or `cls`.
             Some(q) if targets.types.contains(q) => true,
-            Some(q) if SELF_WORDS.contains(&q) => self
-                .context_type(path, r.line)
-                .is_some_and(|c| targets.types.contains(c)),
-            Some(q) if SUPER_WORDS.contains(&q) => any_type,
+            Some(q) if SELF_WORDS.contains(&q) => {
+                let ctx = self.context_type(path, r.line);
+                ctx.is_some_and(|c| targets.types.contains(c))
+                    || (any_type && self.inherits(ctx, r.name))
+            }
+            Some(q) if SUPER_WORDS.contains(&q) => {
+                any_type || (targets.free && q == "super" && family(path) == "rs")
+            }
             Some("") => any_type,
             Some(q) => {
                 let known = self.is_type(path, q);
-                (any_type && !known && !self.modules.contains(q)) || (targets.free && !known)
+                (any_type
+                    && if known {
+                        self.inherits(Some(q), r.name)
+                    } else {
+                        !self.is_module(path, q)
+                    })
+                    || (targets.free && !known)
             }
             None => {
-                targets.free
-                    || (any_type
-                        && self
-                            .context_type(path, r.line)
-                            .is_some_and(|c| targets.types.contains(c)))
+                targets.free || {
+                    let ctx = self.context_type(path, r.line);
+                    any_type
+                        && (ctx.is_some_and(|c| targets.types.contains(c))
+                            || (bare_calls_inherit(path) && self.inherits(ctx, r.name)))
+                }
             }
         }
     }
@@ -241,6 +303,97 @@ mod tests {
         assert_eq!(at("api/t.go"), [(true, true)]);
         // In the type's own package it is the type.
         assert_eq!(at("celtest/e.go"), [(false, true)]);
+    }
+
+    /// vscode: `this.rebind()` in a subclass of the class defining `rebind`, and
+    /// `c.service.isAttached()` in TypeScript while the Rust CLI has a `mod service`.
+    #[test]
+    fn inherited_calls_and_other_languages_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.ts"),
+            "class Base {\n  rebind() {}\n  run() {}\n}\nclass Sub extends Base {\n  run() {}\n  f() {\n    this.rebind();\n    this.run();\n  }\n}\nclass T { isAttached() {} }\nfunction g(c) { c.service.isAttached(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("m.rs"),
+            "mod service;\nfn h() { service::isAttached(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("B.java"),
+            "class P { void go() {} }\nclass Q extends P { void k() { go(); } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("C.java"),
+            "class P2 {\n  static void st() {}\n}\nclass Q2 {\n  static void st() {}\n}\nclass M { void a() { Q.st(); } }\nclass M2 { void a() { Q2.st(); } }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("x.go"), "package x\ntype svc struct{}\n").unwrap();
+        std::fs::write(
+            dir.path().join("g.ts"),
+            "export function top() {}\nsvc.top();\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("r.rs"),
+            "fn top() {}\nmod child {\n    fn f() {\n        super::top();\n    }\n}\n",
+        )
+        .unwrap();
+        let (idx, _) = Index::build(dir.path(), None).unwrap();
+        let r = Resolver::new(&idx);
+        let kept = |name: &str, target: &str| {
+            let mut t = Targets::default();
+            t.add(Some(target));
+            idx.named(name)
+                .filter(|(_, s)| s.role == crate::index::Role::Ref)
+                .map(|(p, s)| {
+                    let one = r.may_target(p, &s, Some(target));
+                    assert_eq!(one, r.may_target_any(p, &s, &t), "{p}:{}", s.line);
+                    (p.to_string(), s.line, one)
+                })
+                .collect::<Vec<_>>()
+        };
+        // Inherited: kept. Overridden in Sub (`this.run()` is Sub's own run): dropped.
+        assert_eq!(kept("rebind", "Base"), [("a.ts".to_string(), 8, true)]);
+        assert_eq!(kept("run", "Base"), [("a.ts".to_string(), 9, false)]);
+        // The Rust module doesn't hide the TypeScript call; it still marks the Rust one.
+        assert_eq!(
+            kept("isAttached", "T"),
+            [
+                ("a.ts".to_string(), 13, true),
+                ("m.rs".to_string(), 2, false)
+            ]
+        );
+        // Java: a bare call in a subclass reaches the inherited method.
+        assert_eq!(kept("go", "P"), [("B.java".to_string(), 2, true)]);
+        // Codex review: `Q.st()` may reach `P2.st` (Q doesn't define `st`); `Q2.st()` can't.
+        assert_eq!(
+            kept("st", "P2"),
+            [
+                ("C.java".to_string(), 7, true),
+                ("C.java".to_string(), 8, false)
+            ]
+        );
+        // Codex review: a Go file's private `type svc` says nothing about TypeScript's
+        // `svc.top()`, and Rust's `super::top()` is the free function.
+        let free = |name: &str| {
+            let mut t = Targets::default();
+            t.add(None);
+            idx.named(name)
+                .filter(|(_, s)| s.role == crate::index::Role::Ref)
+                .map(|(p, s)| {
+                    let one = r.may_target(p, &s, None);
+                    assert_eq!(one, r.may_target_any(p, &s, &t), "{p}:{}", s.line);
+                    (p.to_string(), one)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            free("top"),
+            [("g.ts".to_string(), true), ("r.rs".to_string(), true)]
+        );
     }
 
     #[test]

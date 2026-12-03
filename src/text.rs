@@ -1,6 +1,7 @@
 //! Whole-word text search over the repository, so an agent can tell whether symbol results
 //! are complete without running grep itself. It searches what `git grep --untracked` would:
-//! every file not ignored by git, hidden ones included, skipping binary files.
+//! every file not ignored by git, plus tracked files that a `.gitignore` pattern matches,
+//! hidden ones included, skipping binary files.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -50,8 +51,28 @@ pub fn search(root: &Path, words: &[&str]) -> Scan {
         .then(|| AhoCorasick::new(&words).ok())
         .flatten()
     {
+        // Started first so git lists them while the walk runs.
+        let tracked = tracked_but_ignored(root);
+        let scan = |file: &Path| {
+            let Ok(data) = std::fs::read(file) else {
+                stopped.store(true, Ordering::Relaxed);
+                return;
+            };
+            let found = matches(&finder, &data);
+            if !found.is_empty() {
+                let path = rel_key(root, file).unwrap_or_else(|| file.display().to_string());
+                let mut all = lines.lock().unwrap_or_else(|e| e.into_inner());
+                all.extend(found.into_iter().map(|(word, line, code, member)| Line {
+                    word,
+                    path: path.clone(),
+                    line,
+                    code,
+                    member,
+                }));
+            }
+        };
         crate::index::walker(root).build_parallel().run(|| {
-            let (finder, lines, stopped) = (finder.clone(), &lines, &stopped);
+            let (scan, stopped) = (&scan, &stopped);
             Box::new(move |e| {
                 if Instant::now() > deadline {
                     stopped.store(true, Ordering::Relaxed);
@@ -61,29 +82,23 @@ pub fn search(root: &Path, words: &[&str]) -> Scan {
                     stopped.store(true, Ordering::Relaxed);
                     return ignore::WalkState::Continue;
                 };
-                if !e.file_type().is_some_and(|t| t.is_file()) {
-                    return ignore::WalkState::Continue;
-                }
-                let Ok(data) = std::fs::read(e.path()) else {
-                    stopped.store(true, Ordering::Relaxed);
-                    return ignore::WalkState::Continue;
-                };
-                let found = matches(&finder, &data);
-                if !found.is_empty() {
-                    let path =
-                        rel_key(root, e.path()).unwrap_or_else(|| e.path().display().to_string());
-                    let mut all = lines.lock().unwrap_or_else(|e| e.into_inner());
-                    all.extend(found.into_iter().map(|(word, line, code, member)| Line {
-                        word,
-                        path: path.clone(),
-                        line,
-                        code,
-                        member,
-                    }));
+                if e.file_type().is_some_and(|t| t.is_file()) {
+                    scan(e.path());
                 }
                 ignore::WalkState::Continue
             })
         });
+        // Committed before a `.gitignore` pattern covered them: git still searches them.
+        let tracked = tracked.map(|c| wait_paths(root, c)).unwrap_or_default();
+        for file in tracked {
+            if Instant::now() > deadline {
+                stopped.store(true, Ordering::Relaxed);
+                break;
+            }
+            if file.is_file() {
+                scan(&file);
+            }
+        }
     }
     let mut lines = lines.into_inner().unwrap_or_else(|e| e.into_inner());
     lines.sort_by(|a, b| (&a.path, a.line, a.word).cmp(&(&b.path, b.line, b.word)));
@@ -91,6 +106,42 @@ pub fn search(root: &Path, words: &[&str]) -> Scan {
         lines,
         complete: !stopped.into_inner(),
     }
+}
+
+/// Tracked files that a `.gitignore` pattern matches, which the walk skips. Empty outside a
+/// git repository.
+fn tracked_but_ignored(root: &Path) -> Option<std::process::Child> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--ignored",
+            "--exclude-standard",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()
+}
+
+/// The paths a `tracked_but_ignored` listing printed, joined to `root`.
+fn wait_paths(root: &Path, child: std::process::Child) -> Vec<std::path::PathBuf> {
+    let Some(out) = child.wait_with_output().ok().filter(|o| o.status.success()) else {
+        return Vec::new();
+    };
+    out.stdout
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| std::str::from_utf8(p).ok())
+        .map(|p| root.join(p))
+        .collect()
 }
 
 /// Word characters for `grep -w`: letters, digits and `_`, Unicode ones included (so a
@@ -245,6 +296,26 @@ mod tests {
         std::fs::write(dir.path().join("c.txt"), "setPalette\n").unwrap();
         let scan = search(dir.path(), &["setPalette"]);
         assert!(scan.complete);
+        // Codex review: a file committed before `.gitignore` covered it is still searched.
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        std::fs::remove_dir_all(dir.path().join(".git")).unwrap();
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join(".gitignore"), "").unwrap();
+        git(&["add", "out/x.js"]);
+        std::fs::write(dir.path().join(".gitignore"), "out/\n").unwrap();
+        let tracked = search(dir.path(), &["setPalette"]);
+        assert!(
+            tracked.lines.iter().any(|l| l.path == "out/x.js"),
+            "tracked file under an ignored folder"
+        );
+        assert!(tracked.lines.iter().all(|l| !l.path.starts_with(".git/")));
         let at: Vec<_> = scan
             .lines
             .iter()

@@ -214,6 +214,12 @@ fn depth_two_and_text_check() {
     )
     .unwrap();
     fs::write(dir.path().join("notes.md"), "frame is called by tick\n").unwrap();
+    // Codex review: an import-looking line can pass the function along too.
+    fs::write(
+        dir.path().join("c.js"),
+        "const h = require('./a.js'); h.on(() => tick);\n",
+    )
+    .unwrap();
     fs::write(
         dir.path().join("x.html"),
         "<button onclick=\"tick()\">go</button>\n",
@@ -234,7 +240,8 @@ fn depth_two_and_text_check() {
         text.contains(
             "tick (function a.js:2), 1 refs:\n    a.js:6  in start\n    \
              text: notes.md:1  | frame is called by tick\n    \
-             text: x.html:1  | <button onclick=\"tick()\">go</button>\n  draw"
+             text: x.html:1  | <button onclick=\"tick()\">go</button>\n    \
+             text: 1 import/require lines also contain `tick` (grep -w tick)\n  draw"
         ),
         "{text}"
     );

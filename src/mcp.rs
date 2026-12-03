@@ -294,11 +294,13 @@ fn format_callers<'s>(
         // template markup, strings, exports, files too big to index.
         let listed: HashSet<(&str, usize)> =
             c.refs.iter().map(|h| (h.path.as_str(), h.line)).collect();
-        let (other, elsewhere): (Vec<&text::Line>, Vec<&text::Line>) = lines_for(&c.def.name)
+        let (imports, rest): (Vec<&text::Line>, Vec<&text::Line>) = lines_for(&c.def.name)
             .into_iter()
             .filter(|l| !(l.path == c.def.path && l.line == c.def.line))
             .filter(|l| !listed.contains(&(l.path.as_str(), l.line)))
-            .filter(|l| !is_import(&l.code))
+            .partition(|l| is_import(&l.code));
+        let (other, elsewhere): (Vec<&text::Line>, Vec<&text::Line>) = rest
+            .into_iter()
             // A nested function is only reachable inside its enclosing function, or as a
             // member (`scene?.flip()`, `s["flip"]`) of something that function returned.
             // Other lines most likely name another function; they are counted, not hidden.
@@ -315,6 +317,15 @@ fn format_callers<'s>(
             out.push_str(&format!(
                 "    text: ... {} more lines (grep -w {})\n",
                 other.len() - 3,
+                c.def.name
+            ));
+        }
+        // Counted, not hidden: `const h = require('./h'); h.on(run)` also passes `run`.
+        if !imports.is_empty() {
+            out.push_str(&format!(
+                "    text: {} import/require lines also contain `{}` (grep -w {})\n",
+                imports.len(),
+                c.def.name,
                 c.def.name
             ));
         }
