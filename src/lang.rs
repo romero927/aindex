@@ -59,6 +59,7 @@ fn build() -> Vec<Lang> {
     // TypeScript's tags.scm only covers TS-specific syntax; it is meant to sit on top of JS's.
     let js_extra = include_str!("../queries/js-extra.scm");
     let js_scopes = include_str!("../queries/scopes/js.scm");
+    let jsx_extra = include_str!("../queries/jsx-extra.scm");
     let ts = [
         tree_sitter_javascript::TAGS_QUERY,
         tree_sitter_typescript::TAGS_QUERY,
@@ -95,7 +96,7 @@ fn build() -> Vec<Lang> {
             "javascript",
             &["js", "jsx", "mjs", "cjs"],
             tree_sitter_javascript::LANGUAGE.into(),
-            &[tree_sitter_javascript::TAGS_QUERY, js_extra],
+            &[tree_sitter_javascript::TAGS_QUERY, js_extra, jsx_extra],
         )
         .with_scopes(js_scopes),
         lang(
@@ -109,7 +110,7 @@ fn build() -> Vec<Lang> {
             "tsx",
             &["tsx"],
             tree_sitter_typescript::LANGUAGE_TSX.into(),
-            &ts,
+            &[ts[0], ts[1], ts[2], jsx_extra],
         )
         .with_scopes(js_scopes),
         lang(
@@ -293,7 +294,7 @@ mod tests {
                   g = c.fetchThing;\n\
                   const { fetchThing: h } = c;\n";
         let c = || Some("c".to_string());
-        let unknown = || Some(String::new());
+        let unknown = || Some(crate::resolve::DESTRUCTURED.to_string());
         let want = vec![
             (1, "call".to_string(), c()),
             (2, "value".to_string(), c()),

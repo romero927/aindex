@@ -9,3 +9,20 @@
 ; name, so aindex treats it as unknown.
 (object_pattern (shorthand_property_identifier_pattern) @name) @reference.destructure
 (object_pattern (pair_pattern key: (property_identifier) @name)) @reference.destructure
+; Plain identifiers used as values (issue #3): `const h = helper`, `x = helper`, `return helper`,
+; `{ helper }`, `{ cb: helper }`, `{ cb: c.fetch }`, `return c.fetch`.
+(variable_declarator value: (identifier) @name) @reference.value
+(assignment_expression right: (identifier) @name) @reference.value
+(return_statement (identifier) @name) @reference.value
+(return_statement (member_expression property: (property_identifier) @name)) @reference.value
+(object (shorthand_property_identifier) @name) @reference.value
+(pair value: (identifier) @name) @reference.value
+(pair value: (member_expression property: (property_identifier) @name)) @reference.value
+; A property in the middle of a chain: `stub.createSite.resolves()`, `a.b.c`.
+(member_expression object: (member_expression property: (property_identifier) @name)) @reference.value
+; Imports and exports: `import Header`, `import { Header as H2 }`, `export { Header }`,
+; `export default Header`.
+(import_clause (identifier) @name) @reference.import
+(import_specifier name: (identifier) @name) @reference.import
+(export_specifier name: (identifier) @name) @reference.export
+(export_statement value: (identifier) @name) @reference.export

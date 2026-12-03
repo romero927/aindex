@@ -29,6 +29,9 @@ pub fn split_qualified(name: &str) -> (Option<&str>, &str) {
 }
 
 /// The containers a set of definitions live in, for [`Resolver::may_target_any`].
+/// The qualifier of a destructured name (`const { b } = x`): an object of unknown kind.
+pub const DESTRUCTURED: &str = "?";
+
 #[derive(Default)]
 pub struct Targets<'a> {
     /// Some definition is free (no container, or a type matched by bare name).
@@ -176,6 +179,8 @@ impl<'a> Resolver<'a> {
     pub fn may_target(&self, path: &str, r: &Sym<'a>, target: Option<&str>) -> bool {
         let q = r.qualifier;
         match target {
+            // `const { b } = x`: `x` may be an instance or a module (`require(...)`).
+            _ if q == Some(DESTRUCTURED) => true,
             Some(ty) => match q {
                 Some(q) if q == ty => true,
                 Some(q) if SELF_WORDS.contains(&q) => {
@@ -215,6 +220,7 @@ impl<'a> Resolver<'a> {
     pub fn may_target_any(&self, path: &str, r: &Sym<'a>, targets: &Targets) -> bool {
         let any_type = !targets.types.is_empty();
         match r.qualifier {
+            Some(DESTRUCTURED) => true,
             // Before receiver words: a type may itself be named `Me` or `cls`.
             Some(q) if targets.types.contains(q) => true,
             Some(q) if SELF_WORDS.contains(&q) => {
@@ -256,7 +262,7 @@ impl<'a> Resolver<'a> {
                 .context_type(path, r.line)
                 .is_some_and(|c| targets.types.contains(c)),
             Some(q) if SUPER_WORDS.contains(&q) => false,
-            Some("") => false,
+            Some("" | DESTRUCTURED) => false,
             Some(q) => targets.free && targets.homes.contains(q),
             None => {
                 targets.free

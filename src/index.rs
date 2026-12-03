@@ -597,7 +597,7 @@ pub(crate) fn extract(ctx: &mut TagsContext, lang: &Lang, src: &[u8]) -> Vec<Sym
             // The qualifier for defs (e.g. C++ `Widget::helper`) seeds the container below.
             // A destructured name's receiver is on the other side of `=`: unknown.
             qualifier: if kind == "destructure" {
-                Some(String::new())
+                Some(crate::resolve::DESTRUCTURED.to_string())
             } else {
                 qualifier_before(src, t.name_range.start)
             },
@@ -605,7 +605,45 @@ pub(crate) fn extract(ctx: &mut TagsContext, lang: &Lang, src: &[u8]) -> Vec<Sym
     }
     assign_containers(lang, src, &mut syms);
     crate::infer::receivers(lang.name, src, &mut syms);
+    import_aliases(src, &mut syms);
     syms
+}
+
+/// JS/TS `import { Header as H2 }`: each use of `H2` in the file is also a reference to
+/// `Header`, so `refs Header` finds `<H2 />`.
+fn import_aliases(src: &[u8], syms: &mut Vec<Symbol>) {
+    if !syms.iter().any(|s| s.kind == "import") {
+        return;
+    }
+    let text = String::from_utf8_lossy(src);
+    let mut aliases: Vec<(String, String)> = Vec::new();
+    for import in text.split("import").skip(1) {
+        let Some(body) = import.split_once('{').and_then(|(_, b)| b.split_once('}')) else {
+            continue;
+        };
+        for part in body.0.split(',') {
+            let mut w = part.split_whitespace();
+            if let (Some(orig), Some("as"), Some(local), None) =
+                (w.next(), w.next(), w.next(), w.next())
+                && orig != local
+                && orig != "default"
+            {
+                aliases.push((local.to_string(), orig.to_string()));
+            }
+        }
+    }
+    let extra: Vec<Symbol> = syms
+        .iter()
+        .filter(|s| s.role == Role::Ref && s.kind != "import")
+        .filter_map(|s| {
+            let (_, orig) = aliases.iter().find(|(local, _)| *local == s.name)?;
+            Some(Symbol {
+                name: orig.clone(),
+                ..s.clone()
+            })
+        })
+        .collect();
+    syms.extend(extra);
 }
 
 /// Set each definition's container: the innermost enclosing class-like definition, else an

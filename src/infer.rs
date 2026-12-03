@@ -599,7 +599,11 @@ pub fn receivers(lang: &str, src: &[u8], syms: &mut [Symbol]) {
         .chain(memchr::memchr_iter(b'\n', src).map(|i| i + 1))
         .collect();
     for r in syms.iter_mut().filter(|s| s.role == Role::Ref) {
-        let Some(q) = r.qualifier.as_deref().filter(|q| !q.is_empty()) else {
+        let Some(q) = r
+            .qualifier
+            .as_deref()
+            .filter(|q| !q.is_empty() && *q != crate::resolve::DESTRUCTURED)
+        else {
             continue;
         };
         // Where the receiver starts: `q` right before the name, past `.`/`?.`/`->`/`::`.
@@ -761,5 +765,83 @@ mod tests {
             refs(&[("a.rs", rs)], "A.run"),
             at(&[("a.rs:8", false), ("a.rs:10", false)])
         );
+    }
+}
+
+/// Issue #3: React components and plain functions used through JSX, imports, exports and
+/// values must not look unused.
+#[cfg(test)]
+mod jsx_tests {
+    use crate::index::Index;
+    use crate::query;
+
+    #[test]
+    fn jsx_imports_and_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            (
+                "lib.js",
+                "function helper(x) { return x; }\nclass Widget {}\nmodule.exports = { helper, Widget };\n",
+            ),
+            (
+                "use.js",
+                "const { helper, Widget } = require('./lib');\n[1, 2].map(helper);\nconst h = helper;\nhelper(1);\nnew Widget();\n",
+            ),
+            (
+                "Comp.jsx",
+                "export const Header = () => <div />;\nexport default Header;\n",
+            ),
+            (
+                "Page.jsx",
+                "import Header, { Header as H2 } from './Comp';\nconst onClick = () => {};\nexport const Page = () => <div onClick={onClick}><Header /><H2 /></div>;\n",
+            ),
+            (
+                "Page.tsx",
+                "import { Header as H2 } from './Comp';\nexport const P = () => <H2 />;\n",
+            ),
+            ("t.js", "stub.createSite.resolves(1);\n"),
+        ];
+        for (f, src) in files {
+            std::fs::write(dir.path().join(f), src).unwrap();
+        }
+        let (idx, _) = Index::build(dir.path(), None).unwrap();
+        let at = |name: &str| -> Vec<String> {
+            query::refs(&idx, name)
+                .iter()
+                .map(|h| format!("{}:{}:{} {}", h.path, h.line, h.col, h.kind))
+                .collect()
+        };
+        assert_eq!(
+            at("Header"),
+            [
+                "Comp.jsx:2:16 export",
+                "Page.jsx:1:8 import",
+                "Page.jsx:1:18 import",
+                "Page.jsx:3:51 jsx",
+                "Page.jsx:3:61 jsx",
+                "Page.tsx:1:10 import",
+                "Page.tsx:2:25 jsx",
+            ]
+        );
+        assert_eq!(at("onClick"), ["Page.jsx:3:41 value"]);
+        assert_eq!(
+            at("helper"),
+            [
+                "lib.js:3:20 value",
+                "use.js:1:9 destructure",
+                "use.js:2:12 value",
+                "use.js:3:11 value",
+                "use.js:4:1 call",
+            ]
+        );
+        assert_eq!(
+            at("Widget"),
+            [
+                "lib.js:3:28 value",
+                "use.js:1:17 destructure",
+                "use.js:5:5 class"
+            ]
+        );
+        assert_eq!(at("createSite"), ["t.js:1:6 value"]);
     }
 }
