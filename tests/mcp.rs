@@ -153,3 +153,32 @@ fn limit_truncates_results() {
         "{text}"
     );
 }
+
+#[test]
+fn refuses_outside_a_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.go"), "package a\nfunc A() {}\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_symdex"))
+        .arg("serve")
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut s = Server {
+        stdin: child.stdin.take().unwrap(),
+        stdout: BufReader::new(child.stdout.take().unwrap()),
+        child,
+        next_id: 1,
+    };
+    s.request(
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
+    );
+    let (text, err) = s.call("find_definition", json!({ "name": "A" }));
+    assert!(
+        err && text.contains("not inside a git repository"),
+        "{text}"
+    );
+    assert!(!dir.path().join(".symdex").exists());
+}

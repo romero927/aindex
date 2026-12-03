@@ -94,3 +94,58 @@ fn impact_reports_changed_defs_and_callers() {
     assert_eq!(within, vec!["Use", "Other"]);
     assert!(callers.iter().all(|c| c["changed"] == false));
 }
+
+#[test]
+fn qualified_names_separate_same_named_methods() {
+    let dir = git_repo();
+    let p = dir.path();
+    fs::write(
+        p.join("m.rs"),
+        "mod lang {\n    pub fn build() {}\n}\n\nstruct Index;\n\nimpl Index {\n    fn build() -> Self {\n        Index\n    }\n\n    fn refresh(&self) {\n        Self::build();\n    }\n}\n\nfn main() {\n    Index::build();\n    lang::build();\n}\n",
+    )
+    .unwrap();
+
+    let defs = symdex(p, &["def", "build"]);
+    assert!(defs.contains("m.rs:8:8  method  Index.build"), "{defs}");
+    assert!(defs.contains("m.rs:2:12  method  build"), "{defs}");
+
+    let lines = |out: String| -> Vec<String> {
+        out.lines()
+            .map(|l| l.split_whitespace().next().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        lines(symdex(p, &["refs", "Index.build"])),
+        ["m.rs:13:15", "m.rs:18:12"]
+    );
+    assert_eq!(lines(symdex(p, &["refs", "lang::build"])), ["m.rs:19:11"]);
+    assert_eq!(lines(symdex(p, &["refs", "build"])).len(), 3);
+}
+
+#[test]
+fn finds_repo_root_from_a_subdirectory() {
+    let dir = git_repo();
+    let sub = dir.path().join("pkg");
+    fs::create_dir(&sub).unwrap();
+    let out = symdex(&sub, &["def", "Parse"]);
+    assert!(out.contains("lib.go:3:6"), "{out}");
+    assert!(!sub.join(".symdex").exists());
+}
+
+#[test]
+fn queries_refuse_outside_a_repository_until_indexed() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::write(p.join("a.go"), "package a\nfunc A() {}\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_symdex"))
+        .args(["def", "A"])
+        .current_dir(p)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not inside a git repository"));
+    assert!(!p.join(".symdex").exists());
+
+    symdex(p, &["index"]); // explicit opt-in
+    assert!(symdex(p, &["def", "A"]).contains("a.go:2:6"));
+}

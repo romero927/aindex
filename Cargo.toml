@@ -1,6 +1,6 @@
 [package]
 name = "symdex"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Fast tree-sitter symbol index: definitions, references and git-diff impact"
 license = "MIT"

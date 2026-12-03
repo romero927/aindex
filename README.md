@@ -6,9 +6,14 @@ A fast symbol index for source code, built on [tree-sitter](https://tree-sitter.
 $ symdex index
 indexed 100 files (100 re-parsed), 15378 symbols in 73 ms
 
-$ symdex def Observe
-internal/activity/activity.go:135:18  method  Observe
-internal/strategy/state.go:120:18  method  Observe
+$ symdex def build
+src/index.rs:104:12  method  Index.build
+src/lang.rs:50:4  function  build
+
+$ symdex refs Index.build      # only calls that may target Index::build
+src/main.rs:69:39  call  build
+src/query.rs:42:31  call  build
+...
 
 $ symdex impact HEAD~1
 internal/activity/activity.go:19  type FileChange  (8 refs, 5 not in diff)
@@ -29,13 +34,13 @@ cargo install --git https://github.com/romero927/symdex
 | Command | What it does |
 |---|---|
 | `symdex index [--full]` | Build or refresh the index. Only files whose size or mtime changed are re-parsed. |
-| `symdex def NAME` | Where `NAME` is defined. |
-| `symdex refs NAME` | Where `NAME` is referenced (calls, type uses). |
+| `symdex def NAME` | Where `NAME` is defined. Methods print as `Type.name`. |
+| `symdex refs NAME` | Where `NAME` is referenced (calls, type uses). Pass `Type.name` (or `Type::name`) to narrow to one type's member. |
 | `symdex outline FILE` | The definitions in one file. |
 | `symdex impact [REV]` | Definitions changed between `REV` (default `HEAD`) and the working tree, each with its references, the definition each reference sits in, and whether the diff touched it. |
 | `symdex serve` | Run as an MCP server over stdio (see [Use with coding agents](#use-with-coding-agents-mcp)). |
 
-Every command takes `--root DIR` (default `.`) and `--json` for machine-readable output.
+Every command takes `--root DIR` and `--json` for machine-readable output. Without `--root`, symdex uses the enclosing git repository (or a directory already indexed with `symdex index`), so it works from any subdirectory. Outside a repository, queries and `serve` refuse rather than crawl, say, your home directory; run `symdex index` there to opt in.
 
 Queries refresh the index incrementally before answering, so results are never stale. `symdex index` only needs to be run on its own to warm it up.
 
@@ -81,8 +86,8 @@ Every tool is marked read-only (`readOnlyHint`), so clients that auto-approve re
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `find_definition` | `name`, optional `limit` | `path:line:col  kind  name` for each definition |
-| `find_references` | `name`, optional `limit` | Each call site or type use |
+| `find_definition` | `name`, optional `limit` | `path:line:col  kind  Type.name` for each definition |
+| `find_references` | `name` (optionally `Type.name`), optional `limit` | Each call site or type use |
 | `file_outline` | `path` (relative to the root) | The file's definitions in order |
 | `diff_impact` | optional `rev` (default `HEAD`) | Changed definitions with their references, as in `symdex impact` |
 
@@ -93,7 +98,7 @@ Results are plain text lines to keep them cheap in a model's context. Lists are 
 | Language | Extensions | Tags query |
 |---|---|---|
 | Go | `.go` | upstream |
-| Rust | `.rs` | upstream |
+| Rust | `.rs` | upstream + [`queries/rust-extra.scm`](queries/rust-extra.scm) (path calls like `Foo::new()`) |
 | JavaScript | `.js` `.jsx` `.mjs` `.cjs` | upstream |
 | TypeScript | `.ts` `.tsx` `.mts` `.cts` | upstream JS + TS |
 | Python | `.py` `.pyi` | upstream |
@@ -101,6 +106,7 @@ Results are plain text lines to keep them cheap in a model's context. Lists are 
 | C++ | `.cpp` `.cc` `.cxx` `.h` `.hpp` `.hh` `.hxx` | [`queries/cpp.scm`](queries/cpp.scm) |
 | Java | `.java` | upstream + [`queries/java-extra.scm`](queries/java-extra.scm) |
 | C# | `.cs` | upstream + [`queries/csharp-extra.scm`](queries/csharp-extra.scm) |
+| Svelte, Vue | `.svelte` `.vue` | `<script>` blocks as JS, or TS with `lang="ts"` |
 
 Definitions and references come from each grammar's `tags.scm` query. The upstream C and C++ queries find no references and tag only a function's name rather than its whole body, so symdex ships its own. Java and C# get extra patterns for constructors, enums, records, structs and properties. `.h` files are parsed as C++, which also handles plain C headers.
 
@@ -115,15 +121,23 @@ Adding a language takes one grammar crate and one entry in [`src/lang.rs`](src/l
 
 `impact` parses `git diff -U0 REV`, so brand-new untracked files aren't counted until they're added with `git add`. A definition counts as changed when any changed line falls inside its span. Its callers are the references with the same name, excluding references inside the definition itself.
 
-Matching is by name, not by type resolution. Two functions named `Load` in different packages share their references. That trade-off keeps the tool language-agnostic and fast. Scoping by package or module is on the roadmap.
+### Narrowing same-named symbols
+
+symdex does no type checking, which keeps it fast and language-agnostic. Instead it records two cheap facts:
+
+- **Container** of each definition: the enclosing class, struct, interface or trait; the `impl` block in Rust; the receiver in Go (`func (s *Server) Run`); the qualifier in C++ (`void Widget::draw()`).
+- **Qualifier** of each reference: what it is accessed through (`Index::build()`, `self.run()`, `pkg.Do()`, `a().b()`).
+
+A reference to `Type.name` is kept when it is qualified by `Type`; when it goes through `self`/`this`/`Self` inside that type, or is a bare call inside it; or when its receiver can't be known (a variable or a call result). It is dropped when it goes through a *different* known type or module, or through `self` in another type. The same rules apply to `impact` callers and to unqualified `refs NAME`, which keeps references that may target any of `NAME`'s definitions. The result is usually a small superset of the true callers. It can miss calls that symdex can't see through: an inherited method called as `self.name()` from a subclass, or a call through an import alias. Use the unqualified name when in doubt.
 
 ## Roadmap
 
 - [x] JavaScript/TypeScript, Python, C/C++, Java, C#
-- [ ] Svelte/Vue (script blocks via injections)
+- [x] Svelte/Vue `<script>` blocks
 - [x] `symdex serve`: the same queries as an MCP server for coding agents
 - [ ] `--watch` mode using `notify`
-- [ ] Package/module-aware reference matching to cut false positives
+- [x] Container/qualifier-aware reference matching to cut false positives
+- [ ] Import-aware matching (resolve `use`/`import` aliases)
 - [ ] Binary index format (e.g. `rkyv`) and benchmarks on large repos
 
 ## Development

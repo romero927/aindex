@@ -13,6 +13,8 @@ use tree_sitter_tags::TagsConfiguration;
 pub struct Lang {
     pub name: &'static str,
     pub extensions: &'static [&'static str],
+    /// Markup files (Svelte, Vue) whose code lives in `<script>` blocks; parsed as JS/TS.
+    pub embedded: bool,
     language: Language,
     query: String,
     /// Compiled on first use: query compilation dominates startup, so a repo only pays for
@@ -38,6 +40,7 @@ fn lang(
     Lang {
         name,
         extensions,
+        embedded: false,
         language,
         query: queries.join("\n"),
         config: OnceLock::new(),
@@ -67,7 +70,10 @@ fn build() -> Vec<Lang> {
             "rust",
             &["rs"],
             tree_sitter_rust::LANGUAGE.into(),
-            &[tree_sitter_rust::TAGS_QUERY],
+            &[
+                tree_sitter_rust::TAGS_QUERY,
+                include_str!("../queries/rust-extra.scm"),
+            ],
         ),
         lang(
             "javascript",
@@ -120,7 +126,31 @@ fn build() -> Vec<Lang> {
             tree_sitter_c_sharp::LANGUAGE.into(),
             &[&csharp, include_str!("../queries/csharp-extra.scm")],
         ),
+        embedded("svelte", &["svelte"]),
+        embedded("vue", &["vue"]),
     ]
+}
+
+fn embedded(name: &'static str, extensions: &'static [&'static str]) -> Lang {
+    Lang {
+        embedded: true,
+        ..lang(
+            name,
+            extensions,
+            tree_sitter_javascript::LANGUAGE.into(),
+            &[tree_sitter_javascript::TAGS_QUERY],
+        )
+    }
+}
+
+/// The language used for `<script>` blocks of embedded files.
+pub fn script_lang(typescript: bool) -> &'static Lang {
+    let name = if typescript {
+        "typescript"
+    } else {
+        "javascript"
+    };
+    all().iter().find(|l| l.name == name).expect("registered")
 }
 
 /// All supported languages. Built once and shared across threads.
@@ -145,7 +175,7 @@ mod tests {
     #[test]
     fn every_query_compiles() {
         // Panics with the language name if any tags query is invalid for its grammar.
-        assert_eq!(super::all().len(), 10);
+        assert_eq!(super::all().len(), 12);
         for lang in super::all() {
             lang.config();
         }

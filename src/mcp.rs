@@ -22,7 +22,8 @@ const DEFAULT_LIMIT: usize = 200;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct NameArgs {
-    /// Exact symbol name, e.g. `ParseConfig` or `new`.
+    /// Exact symbol name, e.g. `ParseConfig` or `new`. Qualify with the type to narrow
+    /// methods: `Index.build` (or `Index::build`).
     name: String,
     /// Maximum number of results (default 200).
     limit: Option<usize>,
@@ -43,15 +44,18 @@ pub struct ImpactArgs {
 #[derive(Clone)]
 pub struct Symdex {
     root: PathBuf,
+    /// False when started outside any repository: tools then refuse instead of indexing.
+    enabled: bool,
     /// Serializes index refreshes so concurrent calls don't race writing `.symdex/`.
     lock: Arc<Mutex<()>>,
     tool_router: ToolRouter<Self>,
 }
 
 impl Symdex {
-    pub fn new(root: PathBuf) -> Self {
+    pub fn new(root: PathBuf, enabled: bool) -> Self {
         Self {
             root,
+            enabled,
             lock: Arc::default(),
             tool_router: Self::tool_router(),
         }
@@ -62,6 +66,13 @@ impl Symdex {
     where
         F: FnOnce(&Path, &Index) -> Result<String> + Send + 'static,
     {
+        if !self.enabled {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "symdex is not active: {} is not inside a git repository. Use grep instead, \
+                 or run `symdex index` there first to opt in.",
+                self.root.display()
+            ))]));
+        }
         let root = self.root.clone();
         let lock = self.lock.clone();
         let res = tokio::task::spawn_blocking(move || {
@@ -100,7 +111,7 @@ fn limited(hits: Vec<query::Hit>, limit: Option<usize>, empty: &str) -> String {
 #[tool_router]
 impl Symdex {
     #[tool(
-        description = "Find where a symbol (function, method, type, etc.) is defined. Returns `path:line:col  kind  name` lines. Exact name match.",
+        description = "Find where a symbol (function, method, type, etc.) is defined. Returns `path:line:col  kind  Type.name` lines. Exact name match; pass `Type.name` to pick one type's member.",
         annotations(
             title = "Find definition",
             read_only_hint = true,
@@ -123,7 +134,7 @@ impl Symdex {
     }
 
     #[tool(
-        description = "Find references to a symbol: call sites and type uses. Returns `path:line:col  kind  name` lines. Matches by name only, so same-named symbols in different packages are merged.",
+        description = "Find references to a symbol: call sites and type uses. Returns `path:line:col  kind  name` lines. Pass `Type.name` (as printed by find_definition) to keep only references that may target that type's member; references through other types or modules are dropped, while calls on values of unknown type are kept.",
         annotations(
             title = "Find references",
             read_only_hint = true,
@@ -194,28 +205,39 @@ impl Symdex {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Symdex {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("symdex", env!("CARGO_PKG_VERSION")))
-            .with_instructions(format!(
+        let instructions = if self.enabled {
+            format!(
                 "Symbol index for the repository at {}. Prefer these tools over grep to find \
                  where something is defined or used, and run diff_impact after editing to see \
-                 which callers your change may affect. Supported languages: {}.",
+                 which callers your change may affect. Names may be qualified (`Type.method`) \
+                 to narrow references to one type's member. Supported languages: {}.",
                 self.root.display(),
                 crate::lang::all()
                     .iter()
                     .map(|l| l.name)
                     .collect::<Vec<_>>()
                     .join(", ")
-            ))
+            )
+        } else {
+            format!(
+                "Inactive: {} is not inside a git repository, so there is nothing to index.",
+                self.root.display()
+            )
+        };
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("symdex", env!("CARGO_PKG_VERSION")))
+            .with_instructions(instructions)
     }
 }
 
-pub fn serve(root: PathBuf) -> Result<()> {
+pub fn serve(root: PathBuf, enabled: bool) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     rt.block_on(async {
-        let service = Symdex::new(root).serve(rmcp::transport::stdio()).await?;
+        let service = Symdex::new(root, enabled)
+            .serve(rmcp::transport::stdio())
+            .await?;
         service.waiting().await?;
         Ok(())
     })

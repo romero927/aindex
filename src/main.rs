@@ -3,6 +3,7 @@ mod index;
 mod lang;
 mod mcp;
 mod query;
+mod resolve;
 
 use std::path::PathBuf;
 
@@ -16,9 +17,10 @@ use index::Index;
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// Repository root to index and query.
-    #[arg(long, global = true, default_value = ".")]
-    root: PathBuf,
+    /// Repository root to index and query [default: the enclosing git repository, or the
+    /// current directory].
+    #[arg(long, global = true)]
+    root: Option<PathBuf>,
     /// Print JSON instead of text.
     #[arg(long, global = true)]
     json: bool,
@@ -57,10 +59,35 @@ fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
-    let root = cli
-        .root
-        .canonicalize()
-        .with_context(|| format!("bad --root {}", cli.root.display()))?;
+    let (root, found) = match &cli.root {
+        Some(r) => (
+            r.canonicalize()
+                .with_context(|| format!("bad --root {}", r.display()))?,
+            true,
+        ),
+        None => {
+            let cwd = std::env::current_dir()?;
+            match index::discover_root(&cwd) {
+                Some(r) => (r, true),
+                None => (cwd, false),
+            }
+        }
+    };
+
+    if let Cmd::Serve = cli.cmd {
+        // Agents start the server wherever they were launched, which may be a home directory.
+        // Never crawl that: only serve a git repository, an already-indexed directory, or an
+        // explicit --root.
+        return mcp::serve(root, found);
+    }
+
+    if !found && !matches!(cli.cmd, Cmd::Index { .. }) {
+        anyhow::bail!(
+            "{} is not inside a git repository; run `symdex index` here to index it anyway, \
+             or pass --root",
+            root.display()
+        );
+    }
 
     match cli.cmd {
         Cmd::Index { full } => {
@@ -104,7 +131,7 @@ fn main() -> Result<()> {
                 print!("{}", query::format_impact(&report, &rev));
             }
         }
-        Cmd::Serve => mcp::serve(root)?,
+        Cmd::Serve => unreachable!(),
     }
     Ok(())
 }

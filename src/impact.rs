@@ -8,6 +8,8 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::index::{Index, Role, Symbol};
+use crate::query::qualified;
+use crate::resolve::Resolver;
 
 #[derive(Debug, Serialize)]
 pub struct Caller {
@@ -23,6 +25,8 @@ pub struct Caller {
 pub struct Impacted {
     pub path: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
     pub kind: String,
     pub line: usize,
     pub callers: Vec<Caller>,
@@ -82,6 +86,7 @@ pub fn enclosing_def<'a>(idx: &'a Index, path: &str, line: usize) -> Option<&'a 
 }
 
 pub fn impact(idx: &Index, changed: &BTreeMap<String, BTreeSet<usize>>) -> Vec<Impacted> {
+    let resolver = Resolver::new(idx);
     let mut result = Vec::new();
     for (path, lines) in changed {
         let Some(file) = idx.files.get(path) else {
@@ -91,9 +96,11 @@ pub fn impact(idx: &Index, changed: &BTreeMap<String, BTreeSet<usize>>) -> Vec<I
             if !lines.range(def.start_line..=def.end_line).next().is_some() {
                 continue;
             }
+            let target = Resolver::target_of(def);
             let callers = idx
                 .symbols()
                 .filter(|(_, s)| s.role == Role::Ref && s.name == def.name)
+                .filter(|(p, s)| resolver.may_target(p, s, target))
                 // Skip references inside the changed definition itself (recursion, self-mentions).
                 .filter(|(p, s)| {
                     !(*p == path && def.start_line <= s.line && s.line <= def.end_line)
@@ -101,13 +108,15 @@ pub fn impact(idx: &Index, changed: &BTreeMap<String, BTreeSet<usize>>) -> Vec<I
                 .map(|(p, s)| Caller {
                     path: p.to_string(),
                     line: s.line,
-                    within: enclosing_def(idx, p, s.line).map(|d| d.name.clone()),
+                    within: enclosing_def(idx, p, s.line)
+                        .map(|d| qualified(d.container.as_deref(), &d.name)),
                     changed: changed.get(p).is_some_and(|l| l.contains(&s.line)),
                 })
                 .collect();
             result.push(Impacted {
                 path: path.clone(),
                 name: def.name.clone(),
+                container: def.container.clone(),
                 kind: def.kind.clone(),
                 line: def.line,
                 callers,
