@@ -1,5 +1,6 @@
 mod impact;
 mod index;
+mod infer;
 mod lang;
 mod mcp;
 mod query;
@@ -39,8 +40,15 @@ enum Cmd {
     },
     /// Where is NAME defined?
     Def { name: String },
-    /// Where is NAME referenced?
-    Refs { name: String },
+    /// Where is NAME referenced? A `?` after the kind marks a reference kept only because its
+    /// receiver's type is unknown (`db.update()` for `Service.update`).
+    Refs {
+        name: String,
+        /// Drop the references marked `?`. Stricter, but misses calls through variables
+        /// whose type aindex can't infer.
+        #[arg(long)]
+        resolved_only: bool,
+    },
     /// List the definitions in FILE.
     Outline { file: PathBuf },
     /// Definitions changed since REV, and who references them.
@@ -123,9 +131,15 @@ fn main() -> Result<()> {
             query::annotate(&idx, &root, &mut hits);
             print_hits(cli.json, &hits, &problems)?;
         }
-        Cmd::Refs { name } => {
+        Cmd::Refs {
+            name,
+            resolved_only,
+        } => {
             let (idx, problems) = query::fresh_index(&root)?;
             let mut hits = query::refs(&idx, &name);
+            if resolved_only {
+                hits.retain(|h| h.resolved != Some(false));
+            }
             query::annotate(&idx, &root, &mut hits);
             print_hits(cli.json, &hits, &problems)?;
         }

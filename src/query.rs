@@ -27,6 +27,10 @@ pub struct Hit {
     /// The trimmed source line, so a reader rarely needs to open the file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    /// For references: false when it was kept only because its receiver's type is unknown
+    /// (`db.update()` for `Service.update`), so it may belong to another type.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<bool>,
     #[serde(skip)]
     role: Option<Role>,
 }
@@ -42,6 +46,7 @@ impl Hit {
             container: s.container.map(str::to_string),
             within: None,
             code: None,
+            resolved: None,
             role: Some(s.role),
         }
     }
@@ -129,15 +134,31 @@ pub fn refs(idx: &Index, name: &str) -> Vec<Hit> {
         None => idx
             .named(name)
             .filter(|(_, s)| s.role == Role::Def)
-            .for_each(|(_, s)| targets.add(Resolver::target_of(&s))),
+            .for_each(|(p, s)| {
+                let t = Resolver::target_of(&s);
+                if t.is_none() {
+                    targets.add_home(p);
+                }
+                targets.add(t);
+            }),
     }
     let resolver = Resolver::new(idx);
     idx.named(name)
         .filter(|(_, s)| s.role == Role::Ref)
         // No known definition (e.g. a library function): nothing to narrow by.
         .filter(|(p, s)| targets.is_empty() || resolver.may_target_any(p, s, &targets))
-        .map(|(p, s)| Hit::new(p, &s))
+        .map(|(p, s)| {
+            let mut h = Hit::new(p, &s);
+            // No definition to resolve against (a library function): not marked either way.
+            h.resolved = (!targets.is_empty()).then(|| resolver.resolves(p, &s, &targets));
+            h
+        })
         .collect()
+}
+
+/// How many of `hits` are references marked unresolved.
+pub fn unresolved(hits: &[Hit]) -> usize {
+    hits.iter().filter(|h| h.resolved == Some(false)).count()
 }
 
 /// A definition that some reference sits in, with the references to that definition.
@@ -247,11 +268,12 @@ pub fn format_hits(hits: &[Hit]) -> String {
     for h in hits {
         let _ = write!(
             out,
-            "{}:{}:{}  {}  {}",
+            "{}:{}:{}  {}{}  {}",
             h.path,
             h.line,
             h.col,
             h.kind,
+            if h.resolved == Some(false) { "?" } else { "" },
             qualified(h.container.as_deref(), &h.name)
         );
         if let Some(w) = &h.within {

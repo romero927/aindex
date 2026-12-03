@@ -57,6 +57,18 @@ pub struct NameArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct RefArgs {
+    /// Exact symbol name, e.g. `ParseConfig` or `new`. Qualify with the type to narrow
+    /// methods: `Index.build` (or `Index::build`).
+    name: String,
+    /// Maximum number of results (default 200).
+    limit: Option<usize>,
+    /// Drop references marked `?` (receiver type unknown). Stricter, but misses calls
+    /// through variables whose type aindex can't infer.
+    resolved_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SymbolArgs {
     /// Exact symbol name, e.g. `ParseConfig` or `new`. Qualify with the type to narrow
     /// methods: `Index.build` (or `Index::build`).
@@ -221,6 +233,16 @@ fn refresh(
         ));
     }
     Ok((idx, (!notes.is_empty()).then(|| notes.join("\nnote: "))))
+}
+
+/// `, N marked ?: ...` for a references header, or nothing when every reference resolved.
+fn unresolved_note(hits: &[query::Hit]) -> String {
+    match query::unresolved(hits) {
+        0 => String::new(),
+        n => format!(
+            "; {n} marked `?` have a receiver of unknown type and may belong to another type"
+        ),
+    }
 }
 
 /// Format at most `limit` hits, annotating only those that are shown.
@@ -464,7 +486,7 @@ fn format_text_check(
 #[tool_router]
 impl Aindex {
     #[tool(
-        description = "Look up a symbol in one call: its definitions, then every reference, each with the enclosing function and the source line. Start here to answer \"where is X and what uses it\"; it usually makes reading the files unnecessary. Pass `Type.name` to narrow a common method name to one type, and depth=2 to also see who calls each function that uses it. Ends with a text check: a whole-word search of every file, like `grep -rw`, listing any other lines that mention the name (strings, comments, config, calls it could not resolve). That check is the grep confirmation, so you do not need to grep the same name again.",
+        description = "Look up a symbol in one call: its definitions, then every reference, each with the enclosing function and the source line. Start here to answer \"where is X and what uses it\"; it usually makes reading the files unnecessary. Pass `Type.name` to narrow a common method name to one type (references marked `?` have a receiver of unknown type), and depth=2 to also see who calls each function that uses it. Ends with a text check: a whole-word search of every file, like `grep -rw`, listing any other lines that mention the name (strings, comments, config, calls it could not resolve). That check is the grep confirmation, so you do not need to grep the same name again.",
         annotations(
             title = "Find symbol",
             read_only_hint = true,
@@ -502,10 +524,11 @@ impl Aindex {
             };
             let cut = defs.len().max(refs.len()) > args.limit.unwrap_or(DEFAULT_LIMIT).max(1);
             let mut out = format!(
-                "definitions ({}):\n{}references ({}):\n{}",
+                "definitions ({}):\n{}references ({}{}):\n{}",
                 defs.len(),
                 limited(idx, root, defs, args.limit, NO_DEFS),
                 refs.len(),
+                unresolved_note(&refs),
                 limited(idx, root, refs, args.limit, NO_REFS)
             );
             if let Some((callers, total)) = &callers {
@@ -550,7 +573,7 @@ impl Aindex {
     }
 
     #[tool(
-        description = "Find references to a symbol: call sites and type uses. Returns `path:line:col  kind  name` lines. Pass `Type.name` (as printed by find_definition) to keep only references that may target that type's member; references through other types or modules are dropped, while calls on values of unknown type are kept.",
+        description = "Find references to a symbol: call sites and type uses. Returns `path:line:col  kind  name` lines. Pass `Type.name` (as printed by find_definition) to keep only references that may target that type's member; references through other types or modules are dropped, and a variable's type is inferred from simple bindings in its file (`x = new T()`, `x: T`). Calls on values of unknown type are kept but marked `?` after the kind; pass resolved_only=true to drop them.",
         annotations(
             title = "Find references",
             read_only_hint = true,
@@ -560,11 +583,20 @@ impl Aindex {
     )]
     async fn find_references(
         &self,
-        Parameters(args): Parameters<NameArgs>,
+        Parameters(args): Parameters<RefArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.with_index(move |root, idx| {
-            let hits = query::refs(idx, &args.name);
-            Ok(limited(idx, root, hits, args.limit, NO_REFS.trim_start()))
+            let mut hits = query::refs(idx, &args.name);
+            if args.resolved_only == Some(true) {
+                hits.retain(|h| h.resolved != Some(false));
+            }
+            let note = unresolved_note(&hits);
+            let out = limited(idx, root, hits, args.limit, NO_REFS.trim_start());
+            Ok(if note.is_empty() {
+                out
+            } else {
+                format!("references{note}:\n{out}")
+            })
         })
         .await
     }

@@ -34,6 +34,9 @@ pub struct Targets<'a> {
     /// Some definition is free (no container, or a type matched by bare name).
     pub free: bool,
     pub types: HashSet<&'a str>,
+    /// File stems and directory names of the free definitions: a qualifier naming one
+    /// (`util.parse()`, Go `pkg.Do()`) is that module.
+    pub homes: HashSet<&'a str>,
 }
 
 impl<'a> Targets<'a> {
@@ -43,6 +46,15 @@ impl<'a> Targets<'a> {
                 self.types.insert(t);
             }
             None => self.free = true,
+        }
+    }
+
+    /// Record where a free definition lives, for [`Resolver::resolves`].
+    pub fn add_home(&mut self, path: &'a str) {
+        let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
+        self.homes.insert(file.split('.').next().unwrap_or(file));
+        if let Some(d) = dir.rsplit('/').next().filter(|d| !d.is_empty()) {
+            self.homes.insert(d);
         }
     }
 
@@ -231,6 +243,26 @@ impl<'a> Resolver<'a> {
                         && (ctx.is_some_and(|c| targets.types.contains(c))
                             || (bare_calls_inherit(path) && self.inherits(ctx, r.name)))
                 }
+            }
+        }
+    }
+
+    /// Whether a reference that [`Self::may_target_any`] keeps is known to reach one of
+    /// `targets`, rather than kept because its receiver's type is unknown.
+    pub fn resolves(&self, path: &str, r: &Sym<'a>, targets: &Targets) -> bool {
+        match r.qualifier {
+            Some(q) if targets.types.contains(q) => true,
+            Some(q) if SELF_WORDS.contains(&q) => self
+                .context_type(path, r.line)
+                .is_some_and(|c| targets.types.contains(c)),
+            Some(q) if SUPER_WORDS.contains(&q) => false,
+            Some("") => false,
+            Some(q) => targets.free && targets.homes.contains(q),
+            None => {
+                targets.free
+                    || self
+                        .context_type(path, r.line)
+                        .is_some_and(|c| targets.types.contains(c))
             }
         }
     }

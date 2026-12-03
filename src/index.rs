@@ -604,6 +604,7 @@ pub(crate) fn extract(ctx: &mut TagsContext, lang: &Lang, src: &[u8]) -> Vec<Sym
         });
     }
     assign_containers(lang, src, &mut syms);
+    crate::infer::receivers(lang.name, src, &mut syms);
     syms
 }
 
@@ -626,8 +627,11 @@ fn assign_containers(lang: &Lang, src: &[u8], syms: &mut [Symbol]) {
         {
             open.pop();
         }
+        // On one line (`class A { m() {} }`), the member's name comes after the type's.
         let enclosing = open.iter().rev().map(|&o| &syms[o]).find(|o| {
-            s.end_line <= o.end_line && (o.start_line, o.end_line) != (s.start_line, s.end_line)
+            s.end_line <= o.end_line
+                && ((o.start_line, o.end_line) != (s.start_line, s.end_line)
+                    || (o.line == s.line && o.col < s.col))
         });
         let container = if let Some(o) = enclosing {
             Some(o.name.clone())
