@@ -1,24 +1,24 @@
-# symdex
+# aindex
 
 A fast symbol index for source code, built on [tree-sitter](https://tree-sitter.github.io/). Ask where something is defined, who references it, and, for a git diff, which definitions changed and which callers you might need to check.
 
 ```console
-$ symdex index
+$ aindex index
 indexed 100 files (100 re-parsed), 15378 symbols in 73 ms
 
-$ symdex def build
+$ aindex def build
 src/index.rs:114:12  method  Index.build  | pub fn build(root: &Path, previous: Option<&Index>) -> Result<(Self, BuildStats)> {
 src/lang.rs:75:4  function  build  | fn build() -> Vec<Lang> {
 
-$ symdex refs Index.build      # only calls that may target Index::build
+$ aindex refs Index.build      # only calls that may target Index::build
 src/query.rs:94:31  call  build  in fresh_index  | let (idx, stats) = Index::build(root, prev.as_ref())?;
 ...
 
-$ symdex refs start            # code inside anonymous callbacks is named after the call
+$ aindex refs start            # code inside anonymous callbacks is named after the call
 src/lib/components/TerrainBackground.svelte:419:7  call  start  in onMotionChange  | start();
 src/lib/components/TerrainBackground.svelte:455:5  call  start  in onMount callback  | start();
 
-$ symdex impact HEAD~1
+$ aindex impact HEAD~1
 internal/activity/activity.go:19  type FileChange  (8 refs, 5 not in diff)
     internal/activity/activity.go:72  in Session
     internal/activity/activity.go:76  in Session (changed)
@@ -28,50 +28,62 @@ internal/activity/activity.go:19  type FileChange  (8 refs, 5 not in diff)
 
 ## Install
 
+Download a prebuilt binary for Linux (x86_64, arm64; static), macOS (Apple silicon, Intel) or Windows from the [latest release](https://github.com/romero927/aindex/releases/latest), unpack it and put `aindex` on your `PATH`:
+
 ```sh
-cargo install --git https://github.com/romero927/symdex
+# Linux x86_64; swap the target for your platform
+curl -sL https://github.com/romero927/aindex/releases/latest/download/aindex-x86_64-unknown-linux-musl.tar.gz | tar xz
+install aindex-*/aindex ~/.local/bin/
 ```
+
+Or build it from source with Rust 1.88 or later:
+
+```sh
+cargo install --git https://github.com/romero927/aindex
+```
+
+aindex was called symdex before 0.4. An old `.symdex/` cache is still recognised and is replaced by `.aindex/` the next time the index is saved. If you registered the old MCP server, re-add it under the new name (below) and remove the old one with `claude mcp remove symdex`.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `symdex index [--full]` | Build or refresh the index. Only files whose size or mtime changed are re-parsed. |
-| `symdex def NAME` | Where `NAME` is defined. Methods print as `Type.name`. |
-| `symdex refs NAME` | Where `NAME` is referenced (calls, type uses). Pass `Type.name` (or `Type::name`) to narrow to one type's member. |
-| `symdex outline FILE` | The definitions in one file, with what each is nested in. |
-| `symdex impact [REV]` | Definitions changed between `REV` (default `HEAD`) and the working tree, each with its references, the definition each reference sits in, and whether the diff touched it. |
-| `symdex serve` | Run as an MCP server over stdio (see [Use with coding agents](#use-with-coding-agents-mcp)). |
+| `aindex index [--full]` | Build or refresh the index. Only files whose size or mtime changed are re-parsed. |
+| `aindex def NAME` | Where `NAME` is defined. Methods print as `Type.name`. |
+| `aindex refs NAME` | Where `NAME` is referenced (calls, type uses). Pass `Type.name` (or `Type::name`) to narrow to one type's member. |
+| `aindex outline FILE` | The definitions in one file, with what each is nested in. |
+| `aindex impact [REV]` | Definitions changed between `REV` (default `HEAD`) and the working tree, each with its references, the definition each reference sits in, and whether the diff touched it. |
+| `aindex serve` | Run as an MCP server over stdio (see [Use with coding agents](#use-with-coding-agents-mcp)). |
 
-Every command takes `--root DIR` and `--json` for machine-readable output. Without `--root`, symdex uses the enclosing git repository (or a directory already indexed with `symdex index`), so it works from any subdirectory. Outside a repository, queries and `serve` refuse rather than crawl, say, your home directory; run `symdex index` there to opt in.
+Every command takes `--root DIR` and `--json` for machine-readable output. Without `--root`, aindex uses the enclosing git repository (or a directory already indexed with `aindex index`), so it works from any subdirectory. Outside a repository, queries and `serve` refuse rather than crawl, say, your home directory; run `aindex index` there to opt in.
 
 Each hit shows the trimmed source line after `|`, and references (plus nested definitions) say which function they sit `in`, so the answer usually doesn't need a follow-up read of the file.
 
-Queries refresh the index incrementally before answering, so results are never stale. `symdex index` only needs to be run on its own to warm it up.
+Queries refresh the index incrementally before answering, so results are never stale. `aindex index` only needs to be run on its own to warm it up.
 
-The index lives in `.symdex/` at the root. That folder contains its own `.gitignore`, so it never shows up in `git status`.
+The index lives in `.aindex/` at the root. That folder contains its own `.gitignore`, so it never shows up in `git status`.
 
 ## Use with coding agents (MCP)
 
-`symdex serve` speaks the [Model Context Protocol](https://modelcontextprotocol.io) over stdio, so an agent can ask "where is this defined?" or "what calls this?" instead of grepping. Both clients below start the server in the project folder, so no `--root` is needed. Tested with Claude Code 2.1 and Codex CLI 0.169.
+`aindex serve` speaks the [Model Context Protocol](https://modelcontextprotocol.io) over stdio, so an agent can ask "where is this defined?" or "what calls this?" instead of grepping. Both clients below start the server in the project folder, so no `--root` is needed. Tested with Claude Code 2.1 and Codex CLI 0.169.
 
 **Claude Code**
 
 ```sh
-claude mcp add --scope user symdex -- symdex serve
+claude mcp add --scope user aindex -- aindex serve
 ```
 
 **Codex**
 
 ```sh
-codex mcp add symdex -- symdex serve
+codex mcp add aindex -- aindex serve
 ```
 
 or in `~/.codex/config.toml`:
 
 ```toml
-[mcp_servers.symdex]
-command = "symdex"
+[mcp_servers.aindex]
+command = "aindex"
 args = ["serve"]
 ```
 
@@ -80,14 +92,14 @@ args = ["serve"]
 ```json
 {
   "mcpServers": {
-    "symdex": { "command": "symdex", "args": ["serve", "--root", "/path/to/repo"] }
+    "aindex": { "command": "aindex", "args": ["serve", "--root", "/path/to/repo"] }
   }
 }
 ```
 
-If the client can't find `symdex`, use the full path (`~/.cargo/bin/symdex` after `cargo install`).
+If the client can't find `aindex`, use the full path (`~/.cargo/bin/aindex` after `cargo install`).
 
-Every tool is marked read-only (`readOnlyHint`), so clients that auto-approve read-only tools, Codex among them, run it without prompting. The only thing it writes is its own `.symdex/` cache.
+Every tool is marked read-only (`readOnlyHint`), so clients that auto-approve read-only tools, Codex among them, run it without prompting. The only thing it writes is its own `.aindex/` cache.
 
 | Tool | Arguments | Returns |
 |---|---|---|
@@ -95,7 +107,7 @@ Every tool is marked read-only (`readOnlyHint`), so clients that auto-approve re
 | `find_definition` | `name`, optional `limit` | `path:line:col  kind  Type.name` for each definition |
 | `find_references` | `name` (optionally `Type.name`), optional `limit` | Each call site or type use |
 | `file_outline` | `path` (relative to the root) | The file's definitions in order, with nesting |
-| `diff_impact` | optional `rev` (default `HEAD`) | Changed definitions with their references, as in `symdex impact` |
+| `diff_impact` | optional `rev` (default `HEAD`) | Changed definitions with their references, as in `aindex impact` |
 
 Every line carries its source line and enclosing function, as in the CLI. `find_symbol`, `file_outline` and `diff_impact` set `_meta["anthropic/alwaysLoad"]`, so Claude Code loads them up front instead of deferring them behind a tool search, which would cost the agent a turn before its first lookup.
 
@@ -116,7 +128,7 @@ Results are plain text lines to keep them cheap in a model's context. Lists are 
 | C# | `.cs` | upstream + [`queries/csharp-extra.scm`](queries/csharp-extra.scm) |
 | Svelte, Vue | `.svelte` `.vue` | `<script>` blocks as JS, or TS with `lang="ts"` |
 
-Definitions and references come from each grammar's `tags.scm` query. For JS/TS, Python and Go, a function passed as a value (`addEventListener('resize', onResize)`) also counts as a reference. For JS/TS, Go and Rust, a small extra query finds multi-line anonymous functions passed to calls (`onMount(() => {...})`, `t.Run(name, func...)`, `thread::spawn(|| {...})`), so references inside them report `in onMount callback` instead of nothing. The upstream C and C++ queries find no references and tag only a function's name rather than its whole body, so symdex ships its own. Java and C# get extra patterns for constructors, enums, records, structs and properties. `.h` files are parsed as C++, which also handles plain C headers.
+Definitions and references come from each grammar's `tags.scm` query. For JS/TS, Python and Go, a function passed as a value (`addEventListener('resize', onResize)`) also counts as a reference. For JS/TS, Go and Rust, a small extra query finds multi-line anonymous functions passed to calls (`onMount(() => {...})`, `t.Run(name, func...)`, `thread::spawn(|| {...})`), so references inside them report `in onMount callback` instead of nothing. The upstream C and C++ queries find no references and tag only a function's name rather than its whole body, so aindex ships its own. Java and C# get extra patterns for constructors, enums, records, structs and properties. `.h` files are parsed as C++, which also handles plain C headers.
 
 Adding a language takes one grammar crate and one entry in [`src/lang.rs`](src/lang.rs). Each query is compiled the first time a file of that language is seen, so a repo only pays startup cost for the languages it contains.
 
@@ -125,20 +137,20 @@ Adding a language takes one grammar crate and one entry in [`src/lang.rs`](src/l
 1. **Walk:** the [`ignore`](https://crates.io/crates/ignore) crate, the same walker ripgrep uses, lists files and respects `.gitignore`.
 2. **Diff against the last index:** files whose size and mtime match are reused as-is.
 3. **Parse in parallel:** [`rayon`](https://crates.io/crates/rayon) gives each worker thread its own `TagsContext`. [`tree-sitter-tags`](https://crates.io/crates/tree-sitter-tags) yields each definition or reference with its name position and the line span of the whole node.
-4. **Save:** the result is written atomically to `.symdex/index.bin`, along with a fingerprint of the symdex version and every language's queries. When the fingerprint changes (after an upgrade), the whole index is rebuilt rather than mixing old and new extraction rules. Nothing is written when no file changed.
+4. **Save:** the result is written atomically to `.aindex/index.bin`, along with a fingerprint of the aindex version and every language's queries. When the fingerprint changes (after an upgrade), the whole index is rebuilt rather than mixing old and new extraction rules. Nothing is written when no file changed.
 
-The index is compact: each file stores its distinct names once in a sorted string table, and every symbol is a fixed 33-byte record of ids and positions. A query binary-searches each file's table for the name, so files that never mention it are skipped without decoding anything. Files over 1 MiB (bundles, minified or generated code) are skipped and counted in `symdex index` output.
+The index is compact: each file stores its distinct names once in a sorted string table, and every symbol is a fixed 33-byte record of ids and positions. A query binary-searches each file's table for the name, so files that never mention it are skipped without decoding anything. Files over 1 MiB (bundles, minified or generated code) are skipped and counted in `aindex index` output.
 
 `impact` parses `git diff -U0 REV`, so brand-new untracked files aren't counted until they're added with `git add`. A definition counts as changed when any changed line falls inside its span. Its callers are the references with the same name, excluding references inside the definition itself.
 
 ### Narrowing same-named symbols
 
-symdex does no type checking, which keeps it fast and language-agnostic. Instead it records two cheap facts:
+aindex does no type checking, which keeps it fast and language-agnostic. Instead it records two cheap facts:
 
 - **Container** of each definition: the enclosing class, struct, interface or trait; the `impl` block in Rust; the receiver in Go (`func (s *Server) Run`); the qualifier in C++ (`void Widget::draw()`).
 - **Qualifier** of each reference: what it is accessed through (`Index::build()`, `self.run()`, `pkg.Do()`, `a().b()`).
 
-A reference to `Type.name` is kept when it is qualified by `Type`; when it goes through `self`/`this`/`Self` inside that type, or is a bare call inside it; or when its receiver can't be known (a variable or a call result). It is dropped when it goes through a *different* known type or module, or through `self` in another type. The same rules apply to `impact` callers and to unqualified `refs NAME`, which keeps references that may target any of `NAME`'s definitions. The result is usually a small superset of the true callers. It can miss calls that symdex can't see through: an inherited method called as `self.name()` from a subclass, or a call through an import alias. Use the unqualified name when in doubt.
+A reference to `Type.name` is kept when it is qualified by `Type`; when it goes through `self`/`this`/`Self` inside that type, or is a bare call inside it; or when its receiver can't be known (a variable or a call result). It is dropped when it goes through a *different* known type or module, or through `self` in another type. The same rules apply to `impact` callers and to unqualified `refs NAME`, which keeps references that may target any of `NAME`'s definitions. The result is usually a small superset of the true callers. It can miss calls that aindex can't see through: an inherited method called as `self.name()` from a subclass, or a call through an import alias. Use the unqualified name when in doubt.
 
 ## Performance
 
@@ -150,15 +162,15 @@ Release build on a 4-core Intel i5-4690K (2014), with shallow clones of two larg
 | Full index | 17.4 s | 11.5 s |
 | Index on disk | 127 MB | 126 MB |
 | Refresh, nothing changed | 0.20 s | 0.21 s |
-| `symdex def main` | 0.21 s | 0.23 s |
-| `symdex refs` on a hot name | 0.58 s (`dispose`, 16k refs) | 0.34 s (`Get`, 5.1k refs) |
+| `aindex def main` | 0.21 s | 0.23 s |
+| `aindex refs` on a hot name | 0.58 s (`dispose`, 16k refs) | 0.34 s (`Get`, 5.1k refs) |
 | MCP `find_symbol`, warm server | ~0.1 s | ~0.1 s |
 
 Parsing is about two thirds of indexing time and the tags query most of the rest, so a full index runs close to tree-sitter's own speed. Re-indexing after an edit only re-parses changed files. A small repo (100 files) indexes in under 0.1 s.
 
 ## Limits: when to use grep or an LSP instead
 
-symdex is a fast first look, not the final word. Agents should treat it the way they treat grep: as evidence, not proof. It does not see:
+aindex is a fast first look, not the final word. Agents should treat it the way they treat grep: as evidence, not proof. It does not see:
 
 - Anything that isn't a code symbol: strings, comments, docs, config files, SQL, templates.
 - Languages it doesn't support, files over 1 MiB, and files ignored by `.gitignore` (vendored or generated code).
@@ -166,17 +178,17 @@ symdex is a fast first look, not the final word. Agents should treat it the way 
 - Uses through import aliases and re-exports (`import { build as make }`), or an inherited method called as `self.name()` from a subclass when you ask for `Base.name`.
 - Types: two unrelated `run` methods on values of unknown type both match.
 
-When a result is empty, looks incomplete, or has to be exhaustive (a rename, deleting "unused" code, a security fix), confirm with grep or an LSP. The MCP server tells agents this in its instructions, and empty results say what symdex can't see rather than just "none".
+When a result is empty, looks incomplete, or has to be exhaustive (a rename, deleting "unused" code, a security fix), confirm with grep or an LSP. The MCP server tells agents this in its instructions, and empty results say what aindex can't see rather than just "none".
 
-symdex also says when the index itself has gaps: files over 1 MiB, files it couldn't read, folders it couldn't list, or an index it couldn't save. `symdex index` prints them, CLI queries print them with an empty result, and the MCP server adds a `note:` to its first answer, whenever the gaps change, and to every empty or failed result:
+aindex also says when the index itself has gaps: files over 1 MiB, files it couldn't read, folders it couldn't list, or an index it couldn't save. `aindex index` prints them, CLI queries print them with an empty result, and the MCP server adds a `note:` to its first answer, whenever the gaps change, and to every empty or failed result:
 
 ```
-note: not indexed: 1 file over 1024 KiB (big.js); 1 folder that could not be listed (locked: Permission denied (os error 13)). Symbols in these are invisible to symdex; use grep/Read for them.
+note: not indexed: 1 file over 1024 KiB (big.js); 1 folder that could not be listed (locked: Permission denied (os error 13)). Symbols in these are invisible to aindex; use grep/Read for them.
 ```
 
 ## Pairing with an LSP
 
-symdex answers "where is this name" in one cheap call across a whole repo; a language server answers type-aware questions (go to definition of *this* call, find references, rename, diagnostics) but is slower to start and works one position at a time. They complement each other: use symdex to find the place, an LSP to be sure.
+aindex answers "where is this name" in one cheap call across a whole repo; a language server answers type-aware questions (go to definition of *this* call, find references, rename, diagnostics) but is slower to start and works one position at a time. They complement each other: use aindex to find the place, an LSP to be sure.
 
 Claude Code can talk to language servers through code-intelligence plugins from the official marketplace. Install the server binary so it is on `PATH`, then the plugin with `/plugin install NAME@claude-plugins-official`:
 
@@ -190,13 +202,13 @@ Claude Code can talk to language servers through code-intelligence plugins from 
 | Java | `jdtls-lsp` | Eclipse JDT Language Server (`jdtls`) |
 | C# | `csharp-lsp` | `dotnet tool install -g csharp-ls` |
 
-Svelte and Vue have no official plugin; their language servers (`svelte-language-server`, `@vue/language-server`) can be added as a custom plugin. Other plugins in the marketplace cover Kotlin, Swift, PHP, Ruby and Lua, which symdex doesn't index.
+Svelte and Vue have no official plugin; their language servers (`svelte-language-server`, `@vue/language-server`) can be added as a custom plugin. Other plugins in the marketplace cover Kotlin, Swift, PHP, Ruby and Lua, which aindex doesn't index.
 
 ## Roadmap
 
 - [x] JavaScript/TypeScript, Python, C/C++, Java, C#
 - [x] Svelte/Vue `<script>` blocks
-- [x] `symdex serve`: the same queries as an MCP server for coding agents
+- [x] `aindex serve`: the same queries as an MCP server for coding agents
 - [ ] `--watch` mode using `notify`
 - [x] Container/qualifier-aware reference matching to cut false positives
 - [ ] Import-aware matching (resolve `use`/`import` aliases)

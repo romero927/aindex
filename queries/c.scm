@@ -1,4 +1,4 @@
-; symdex tags for C. Upstream tags.scm has no references and tags only the
+; aindex tags for C. Upstream tags.scm has no references and tags only the
 ; declarator, so edits inside a function body would be missed by `impact`.
 ; When two patterns tag the same name, the earlier pattern wins.
 

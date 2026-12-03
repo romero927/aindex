@@ -1,4 +1,4 @@
-; symdex tags for C++ (also used for .h). See c.scm for why these replace upstream.
+; aindex tags for C++ (also used for .h). See c.scm for why these replace upstream.
 ; When two patterns tag the same name, the earlier pattern wins.
 
 (function_definition

@@ -1,4 +1,4 @@
-//! `symdex serve`: the same queries exposed as an MCP server over stdio.
+//! `aindex serve`: the same queries exposed as an MCP server over stdio.
 //!
 //! Every tool call refreshes the index incrementally first, so an agent that has just
 //! edited files gets up-to-date answers without calling a separate "reindex" tool.
@@ -24,8 +24,8 @@ use crate::{impact, query};
 /// Every empty-result message contains this, so a note on indexing gaps goes with it.
 const EMPTY_MARK: &str = "none indexed";
 
-/// Empty results say what symdex can't see, so an agent falls back instead of trusting a miss.
-const NO_DEFS: &str = "  none indexed (symdex only sees definitions in supported source files; \
+/// Empty results say what aindex can't see, so an agent falls back instead of trusting a miss.
+const NO_DEFS: &str = "  none indexed (aindex only sees definitions in supported source files; \
                        try grep for config, generated or vendored code, or other languages)";
 const NO_REFS: &str = "  none indexed (dynamic calls, strings, aliases and unindexed files are \
                        not seen; grep before concluding it is unused)";
@@ -94,7 +94,7 @@ impl Notes {
 }
 
 #[derive(Clone)]
-pub struct Symdex {
+pub struct Aindex {
     root: PathBuf,
     /// False when started outside any repository: tools then refuse instead of indexing.
     enabled: bool,
@@ -106,7 +106,7 @@ pub struct Symdex {
     tool_router: ToolRouter<Self>,
 }
 
-impl Symdex {
+impl Aindex {
     pub fn new(root: PathBuf, enabled: bool) -> Self {
         Self {
             root,
@@ -125,8 +125,8 @@ impl Symdex {
     {
         if !self.enabled {
             return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                "symdex is not active: {} is not inside a git repository. Use grep instead, \
-                 or run `symdex index` there first to opt in.",
+                "aindex is not active: {} is not inside a git repository. Use grep instead, \
+                 or run `aindex index` there first to opt in.",
                 self.root.display()
             ))]));
         }
@@ -151,9 +151,9 @@ impl Symdex {
                 self.notes.attach(note, &mut text, true);
                 CallToolResult::error(vec![ContentBlock::text(text)])
             }
-            // The index itself could not be built or loaded: nothing symdex says is reliable.
+            // The index itself could not be built or loaded: nothing aindex says is reliable.
             Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
-                "symdex could not index this repository ({e:#}). Its answers are unavailable \
+                "aindex could not index this repository ({e:#}). Its answers are unavailable \
                  until this is fixed; use grep/Read instead."
             ))]),
         })
@@ -187,7 +187,7 @@ fn refresh(
                 match snapshot.save(&root) {
                     Ok(()) => *error = None,
                     Err(e) => {
-                        eprintln!("symdex: could not save the index (will retry): {e:#}");
+                        eprintln!("aindex: could not save the index (will retry): {e:#}");
                         *error = Some(format!("{e:#}"));
                         saves.failed.store(true, Ordering::SeqCst);
                     }
@@ -198,7 +198,7 @@ fn refresh(
     let mut notes: Vec<String> = stats.problems.summary().into_iter().collect();
     if let Some(e) = &*saves.error.lock().unwrap_or_else(|e| e.into_inner()) {
         notes.push(format!(
-            "the index could not be saved to .symdex/ ({e}); answers are still current, \
+            "the index could not be saved to .aindex/ ({e}); answers are still current, \
              but each new session re-indexes from scratch"
         ));
     }
@@ -231,7 +231,7 @@ fn limited(
 }
 
 #[tool_router]
-impl Symdex {
+impl Aindex {
     #[tool(
         description = "Look up a symbol in one call: its definitions, then every reference, each with the enclosing function and the source line. Start here to answer \"where is X and what uses it\"; it usually makes reading the files unnecessary. Pass `Type.name` to narrow a common method name to one type. Name-based, so for exhaustive answers (renames, dead code) confirm with grep.",
         annotations(
@@ -351,7 +351,7 @@ impl Symdex {
 }
 
 #[tool_handler(router = self.tool_router)]
-impl ServerHandler for Symdex {
+impl ServerHandler for Aindex {
     fn get_info(&self) -> ServerConfig {
         let instructions = if self.enabled {
             format!(
@@ -366,7 +366,7 @@ impl ServerHandler for Symdex {
                  through import aliases and re-exports. When a result is empty, looks \
                  incomplete, or must be exhaustive (renames, deletions, security fixes), \
                  confirm with grep/Read or an LSP. Never conclude something is unused from \
-                 symdex alone.",
+                 aindex alone.",
                 self.root.display(),
                 crate::lang::all()
                     .iter()
@@ -382,7 +382,7 @@ impl ServerHandler for Symdex {
             )
         };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("symdex", env!("CARGO_PKG_VERSION")))
+            .with_server_info(Implementation::new("aindex", env!("CARGO_PKG_VERSION")))
             .with_instructions(instructions)
     }
 }
@@ -392,7 +392,7 @@ pub fn serve(root: PathBuf, enabled: bool) -> Result<()> {
         .enable_all()
         .build()?;
     rt.block_on(async {
-        let service = Symdex::new(root, enabled)
+        let service = Aindex::new(root, enabled)
             .serve(rmcp::transport::stdio())
             .await?;
         service.waiting().await?;

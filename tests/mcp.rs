@@ -1,4 +1,4 @@
-//! Drives `symdex serve` over stdio with raw JSON-RPC, the way an MCP client would.
+//! Drives `aindex serve` over stdio with raw JSON-RPC, the way an MCP client would.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -15,13 +15,13 @@ struct Server {
 
 impl Server {
     fn start(root: &std::path::Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_symdex"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_aindex"))
             .args(["serve", "--root"])
             .arg(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .expect("spawn symdex serve");
+            .expect("spawn aindex serve");
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let mut s = Server {
@@ -38,7 +38,7 @@ impl Server {
                 "clientInfo": { "name": "test", "version": "0" }
             }),
         );
-        assert_eq!(init["serverInfo"]["name"], "symdex");
+        assert_eq!(init["serverInfo"]["name"], "aindex");
         s.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
         s
     }
@@ -168,7 +168,7 @@ fn limit_truncates_results() {
     );
 }
 
-/// Files symdex can't index are mentioned once, then again only with empty results.
+/// Files aindex can't index are mentioned once, then again only with empty results.
 #[test]
 fn notes_indexing_gaps() {
     let dir = tempfile::tempdir().unwrap();
@@ -201,7 +201,7 @@ fn notes_indexing_gaps() {
 fn refuses_outside_a_repository() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("a.go"), "package a\nfunc A() {}\n").unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_symdex"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aindex"))
         .arg("serve")
         .current_dir(dir.path())
         .stdin(Stdio::piped())
@@ -223,5 +223,5 @@ fn refuses_outside_a_repository() {
         err && text.contains("not inside a git repository"),
         "{text}"
     );
-    assert!(!dir.path().join(".symdex").exists());
+    assert!(!dir.path().join(".aindex").exists());
 }

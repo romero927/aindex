@@ -18,8 +18,8 @@ fn run(dir: &Path, cmd: &str, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-fn symdex(dir: &Path, args: &[&str]) -> String {
-    run(dir, env!("CARGO_BIN_EXE_symdex"), args)
+fn aindex(dir: &Path, args: &[&str]) -> String {
+    run(dir, env!("CARGO_BIN_EXE_aindex"), args)
 }
 
 fn git_repo() -> tempfile::TempDir {
@@ -51,12 +51,12 @@ fn git_repo() -> tempfile::TempDir {
 fn def_and_refs() {
     let repo = git_repo();
     let p = repo.path();
-    symdex(p, &["index"]);
+    aindex(p, &["index"]);
     assert_eq!(
-        symdex(p, &["def", "Parse"]).trim(),
+        aindex(p, &["def", "Parse"]).trim(),
         "lib.go:3:6  function  Parse  | func Parse(s string) int {"
     );
-    let refs = symdex(p, &["refs", "Parse"]);
+    let refs = aindex(p, &["refs", "Parse"]);
     assert!(
         refs.contains("lib.go:8:9  call  Parse  in Use  | return Parse(\"x\")")
             && refs.contains("other.go:4:"),
@@ -68,9 +68,9 @@ fn def_and_refs() {
 fn queries_pick_up_edits_without_reindex() {
     let repo = git_repo();
     let p = repo.path();
-    symdex(p, &["index"]);
+    aindex(p, &["index"]);
     fs::write(p.join("new.go"), "package lib\n\nfunc Fresh() {}\n").unwrap();
-    assert!(symdex(p, &["def", "Fresh"]).contains("new.go:3:6"));
+    assert!(aindex(p, &["def", "Fresh"]).contains("new.go:3:6"));
 }
 
 #[test]
@@ -83,7 +83,7 @@ fn impact_reports_changed_defs_and_callers() {
     )
     .unwrap();
 
-    let json: serde_json::Value = serde_json::from_str(&symdex(p, &["--json", "impact"])).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&aindex(p, &["--json", "impact"])).unwrap();
     let report = json.as_array().unwrap();
     assert_eq!(report.len(), 1, "{json:#}");
     assert_eq!(report[0]["name"], "Parse");
@@ -106,7 +106,7 @@ fn qualified_names_separate_same_named_methods() {
     )
     .unwrap();
 
-    let defs = symdex(p, &["def", "build"]);
+    let defs = aindex(p, &["def", "build"]);
     assert!(defs.contains("m.rs:8:8  method  Index.build"), "{defs}");
     assert!(defs.contains("m.rs:2:12  method  build"), "{defs}");
 
@@ -116,11 +116,11 @@ fn qualified_names_separate_same_named_methods() {
             .collect()
     };
     assert_eq!(
-        lines(symdex(p, &["refs", "Index.build"])),
+        lines(aindex(p, &["refs", "Index.build"])),
         ["m.rs:13:15", "m.rs:18:12"]
     );
-    assert_eq!(lines(symdex(p, &["refs", "lang::build"])), ["m.rs:19:11"]);
-    assert_eq!(lines(symdex(p, &["refs", "build"])).len(), 3);
+    assert_eq!(lines(aindex(p, &["refs", "lang::build"])), ["m.rs:19:11"]);
+    assert_eq!(lines(aindex(p, &["refs", "build"])).len(), 3);
 }
 
 #[test]
@@ -128,9 +128,9 @@ fn finds_repo_root_from_a_subdirectory() {
     let dir = git_repo();
     let sub = dir.path().join("pkg");
     fs::create_dir(&sub).unwrap();
-    let out = symdex(&sub, &["def", "Parse"]);
+    let out = aindex(&sub, &["def", "Parse"]);
     assert!(out.contains("lib.go:3:6"), "{out}");
-    assert!(!sub.join(".symdex").exists());
+    assert!(!sub.join(".aindex").exists());
 }
 
 #[test]
@@ -138,17 +138,17 @@ fn queries_refuse_outside_a_repository_until_indexed() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
     fs::write(p.join("a.go"), "package a\nfunc A() {}\n").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_symdex"))
+    let out = Command::new(env!("CARGO_BIN_EXE_aindex"))
         .args(["def", "A"])
         .current_dir(p)
         .output()
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("not inside a git repository"));
-    assert!(!p.join(".symdex").exists());
+    assert!(!p.join(".aindex").exists());
 
-    symdex(p, &["index"]); // explicit opt-in
-    assert!(symdex(p, &["def", "A"]).contains("a.go:2:6"));
+    aindex(p, &["index"]); // explicit opt-in
+    assert!(aindex(p, &["def", "A"]).contains("a.go:2:6"));
 }
 
 #[test]
@@ -160,7 +160,7 @@ fn functions_passed_as_values_are_references() {
         "function resize() {}\nresize();\nwindow.addEventListener('resize', resize);\n",
     )
     .unwrap();
-    let refs = symdex(p, &["refs", "resize"]);
+    let refs = aindex(p, &["refs", "resize"]);
     assert!(refs.contains("app.js:2:1  call"), "{refs}");
     assert!(refs.contains("app.js:3:35  value"), "{refs}");
 }

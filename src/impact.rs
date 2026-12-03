@@ -1,4 +1,4 @@
-//! `symdex impact`: which definitions a git diff touched, and who references them.
+//! `aindex impact`: which definitions a git diff touched, and who references them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

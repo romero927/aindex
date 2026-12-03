@@ -101,7 +101,7 @@ pub fn fresh_index(root: &Path) -> Result<(Index, index::Problems)> {
     let prev = Index::load(root).ok();
     let had_index = prev.is_some();
     let (idx, stats) = Index::build(root, prev.as_ref())
-        .context("symdex could not index this repository; use grep instead")?;
+        .context("aindex could not index this repository; use grep instead")?;
     if stats.changed() || !had_index {
         idx.save(root)?;
     }

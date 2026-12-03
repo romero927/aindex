@@ -1,10 +1,11 @@
 [package]
-name = "symdex"
-version = "0.3.0"
+name = "aindex"
+version = "0.4.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Fast tree-sitter symbol index: definitions, references and git-diff impact"
 license = "MIT"
-repository = "https://github.com/romero927/symdex"
+repository = "https://github.com/romero927/aindex"
 keywords = ["tree-sitter", "code-search", "index", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 

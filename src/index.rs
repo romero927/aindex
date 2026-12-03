@@ -14,9 +14,11 @@ use tree_sitter_tags::TagsContext;
 use crate::lang::{self, Lang};
 
 const INDEX_VERSION: u32 = 3;
-pub const INDEX_DIR: &str = ".symdex";
+pub const INDEX_DIR: &str = ".aindex";
+/// Where the index lived before the project was renamed from symdex.
+const LEGACY_DIR: &str = ".symdex";
 const INDEX_FILE: &str = "index.bin";
-const MAGIC: &[u8; 8] = b"SYMDEX\0\0";
+const MAGIC: &[u8; 8] = b"AINDEX\0\0";
 
 /// Files larger than this are skipped: they are almost always generated (protobuf output,
 /// fixtures, bundles), slow to parse, and flood results. Search them with grep.
@@ -315,7 +317,7 @@ impl Problems {
             ));
         }
         Some(format!(
-            "not indexed: {}. Symbols in these are invisible to symdex; use grep/Read for them.",
+            "not indexed: {}. Symbols in these are invisible to aindex; use grep/Read for them.",
             parts.join("; ")
         ))
     }
@@ -336,11 +338,11 @@ impl Index {
     pub fn load(root: &Path) -> Result<Self> {
         let p = Self::path(root);
         let data = fs::read(&p)
-            .with_context(|| format!("no index at {} (run `symdex index` first)", p.display()))?;
+            .with_context(|| format!("no index at {} (run `aindex index` first)", p.display()))?;
         let idx = codec::decode(&data).context("index is corrupt or from another version")?;
         anyhow::ensure!(
             idx.fingerprint == lang::fingerprint(),
-            "index was built by a different symdex version; re-run `symdex index`"
+            "index was built by a different aindex version; re-run `aindex index`"
         );
         Ok(idx)
     }
@@ -363,6 +365,7 @@ impl Index {
         fs::rename(&tmp, Self::path(root))?;
         // Index format 2 and earlier.
         let _ = fs::remove_file(dir.join("index.json"));
+        remove_legacy_dir(root);
         Ok(())
     }
 
@@ -760,18 +763,37 @@ fn line_starts(src: &[u8]) -> Vec<usize> {
 }
 
 /// The nearest directory at or above `start` that is a git repository root or already has
-/// a symdex index.
+/// a aindex index.
 pub fn discover_root(start: &Path) -> Option<PathBuf> {
     start
         .ancestors()
         .find(|d| {
-            let dir = d.join(INDEX_DIR);
-            // `index.json`: the format before the binary index; still marks an opted-in root.
+            // `index.json`: the format before the binary index; `.symdex`: the folder before
+            // the rename. Both still mark an opted-in root.
             d.join(".git").exists()
-                || dir.join(INDEX_FILE).exists()
-                || dir.join("index.json").exists()
+                || [INDEX_DIR, LEGACY_DIR].iter().any(|n| {
+                    let dir = d.join(n);
+                    dir.join(INDEX_FILE).exists() || dir.join("index.json").exists()
+                })
         })
         .map(Path::to_path_buf)
+}
+
+/// Remove the pre-rename `.symdex/` cache once `.aindex/` has replaced it. Only files symdex
+/// itself wrote are removed, and the folder only if that leaves it empty.
+fn remove_legacy_dir(root: &Path) {
+    let dir = root.join(LEGACY_DIR);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if matches!(&*name, "index.bin" | "index.json" | ".gitignore") || name.ends_with(".tmp") {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+    let _ = fs::remove_dir(&dir);
 }
 
 pub fn rel_key(root: &Path, path: &Path) -> Option<String> {
@@ -862,7 +884,7 @@ mod codec {
 
     pub fn decode(data: &[u8]) -> Result<Index> {
         let mut r = Reader(data);
-        anyhow::ensure!(r.take(8)? == MAGIC, "not a symdex index");
+        anyhow::ensure!(r.take(8)? == MAGIC, "not a aindex index");
         let version = r.u32()?;
         anyhow::ensure!(version == INDEX_VERSION, "index format {version}");
         let fingerprint = r.u64()?;
@@ -1241,13 +1263,33 @@ func B() { B() }
     #[test]
     fn legacy_index_marks_root() {
         let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join(".symdex")).unwrap();
+        fs::create_dir_all(dir.path().join(".aindex")).unwrap();
         fs::create_dir_all(dir.path().join("sub")).unwrap();
-        fs::write(dir.path().join(".symdex/index.json"), "{}").unwrap();
+        fs::write(dir.path().join(".aindex/index.json"), "{}").unwrap();
         assert_eq!(
             discover_root(&dir.path().join("sub")).as_deref(),
             Some(dir.path())
         );
+    }
+
+    /// A `.symdex/` cache from before the rename marks the root, then is replaced.
+    #[test]
+    fn pre_rename_cache_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join(".symdex");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(dir.path().join("sub")).unwrap();
+        fs::write(old.join("index.bin"), "old").unwrap();
+        fs::write(old.join(".gitignore"), "*\n").unwrap();
+        assert_eq!(
+            discover_root(&dir.path().join("sub")).as_deref(),
+            Some(dir.path())
+        );
+        fs::write(dir.path().join("a.go"), "package a\nfunc A() {}\n").unwrap();
+        let (idx, _) = Index::build(dir.path(), None).unwrap();
+        idx.save(dir.path()).unwrap();
+        assert!(!old.exists());
+        assert!(Index::path(dir.path()).exists());
     }
 
     #[test]

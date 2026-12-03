@@ -1,6 +1,6 @@
 //! Narrowing name matches using containers and qualifiers.
 //!
-//! symdex has no type checker, so it cannot resolve `x.build()` exactly. What it can do is
+//! aindex has no type checker, so it cannot resolve `x.build()` exactly. What it can do is
 //! rule out references that clearly point elsewhere: `lang::build()` is not a call to
 //! `Index::build`, and `self.build()` inside `impl Wrap` is not either. References it cannot
 //! decide (`x.build()` on a local variable) are kept.

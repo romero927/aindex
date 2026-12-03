@@ -83,7 +83,7 @@ fn main() -> Result<()> {
 
     if !found && !matches!(cli.cmd, Cmd::Index { .. }) {
         anyhow::bail!(
-            "{} is not inside a git repository; run `symdex index` here to index it anyway, \
+            "{} is not inside a git repository; run `aindex index` here to index it anyway, \
              or pass --root",
             root.display()
         );
@@ -157,7 +157,7 @@ fn print_hits(json: bool, hits: &[query::Hit], problems: &index::Problems) -> Re
         return print_json(hits);
     }
     if hits.is_empty() {
-        eprintln!("no matches in indexed source files (try grep for anything symdex doesn't see)");
+        eprintln!("no matches in indexed source files (try grep for anything aindex doesn't see)");
         if let Some(note) = problems.summary() {
             eprintln!("note: {note}");
         }
