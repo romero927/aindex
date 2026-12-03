@@ -7,13 +7,16 @@ $ symdex index
 indexed 100 files (100 re-parsed), 15378 symbols in 73 ms
 
 $ symdex def build
-src/index.rs:104:12  method  Index.build
-src/lang.rs:50:4  function  build
+src/index.rs:114:12  method  Index.build  | pub fn build(root: &Path, previous: Option<Index>) -> Result<(Self, BuildStats)> {
+src/lang.rs:75:4  function  build  | fn build() -> Vec<Lang> {
 
 $ symdex refs Index.build      # only calls that may target Index::build
-src/main.rs:69:39  call  build
-src/query.rs:42:31  call  build
+src/query.rs:94:31  call  build  in fresh_index  | let (idx, stats) = Index::build(root, prev)?;
 ...
+
+$ symdex refs start            # code inside anonymous callbacks is named after the call
+src/lib/components/TerrainBackground.svelte:419:7  call  start  in onMotionChange  | start();
+src/lib/components/TerrainBackground.svelte:455:5  call  start  in onMount callback  | start();
 
 $ symdex impact HEAD~1
 internal/activity/activity.go:19  type FileChange  (8 refs, 5 not in diff)
@@ -36,11 +39,13 @@ cargo install --git https://github.com/romero927/symdex
 | `symdex index [--full]` | Build or refresh the index. Only files whose size or mtime changed are re-parsed. |
 | `symdex def NAME` | Where `NAME` is defined. Methods print as `Type.name`. |
 | `symdex refs NAME` | Where `NAME` is referenced (calls, type uses). Pass `Type.name` (or `Type::name`) to narrow to one type's member. |
-| `symdex outline FILE` | The definitions in one file. |
+| `symdex outline FILE` | The definitions in one file, with what each is nested in. |
 | `symdex impact [REV]` | Definitions changed between `REV` (default `HEAD`) and the working tree, each with its references, the definition each reference sits in, and whether the diff touched it. |
 | `symdex serve` | Run as an MCP server over stdio (see [Use with coding agents](#use-with-coding-agents-mcp)). |
 
 Every command takes `--root DIR` and `--json` for machine-readable output. Without `--root`, symdex uses the enclosing git repository (or a directory already indexed with `symdex index`), so it works from any subdirectory. Outside a repository, queries and `serve` refuse rather than crawl, say, your home directory; run `symdex index` there to opt in.
+
+Each hit shows the trimmed source line after `|`, and references (plus nested definitions) say which function they sit `in`, so the answer usually doesn't need a follow-up read of the file.
 
 Queries refresh the index incrementally before answering, so results are never stale. `symdex index` only needs to be run on its own to warm it up.
 
@@ -86,10 +91,13 @@ Every tool is marked read-only (`readOnlyHint`), so clients that auto-approve re
 
 | Tool | Arguments | Returns |
 |---|---|---|
+| `find_symbol` | `name` (optionally `Type.name`), optional `limit` | Definitions, then references, in one call. Start here |
 | `find_definition` | `name`, optional `limit` | `path:line:col  kind  Type.name` for each definition |
 | `find_references` | `name` (optionally `Type.name`), optional `limit` | Each call site or type use |
-| `file_outline` | `path` (relative to the root) | The file's definitions in order |
+| `file_outline` | `path` (relative to the root) | The file's definitions in order, with nesting |
 | `diff_impact` | optional `rev` (default `HEAD`) | Changed definitions with their references, as in `symdex impact` |
+
+Every line carries its source line and enclosing function, as in the CLI. `find_symbol`, `file_outline` and `diff_impact` set `_meta["anthropic/alwaysLoad"]`, so Claude Code loads them up front instead of deferring them behind a tool search, which would cost the agent a turn before its first lookup.
 
 Results are plain text lines to keep them cheap in a model's context. Lists are capped at 200 by default, with a note saying how many were left out. Every call refreshes the index first, so the agent's own edits show up straight away.
 
@@ -108,7 +116,7 @@ Results are plain text lines to keep them cheap in a model's context. Lists are 
 | C# | `.cs` | upstream + [`queries/csharp-extra.scm`](queries/csharp-extra.scm) |
 | Svelte, Vue | `.svelte` `.vue` | `<script>` blocks as JS, or TS with `lang="ts"` |
 
-Definitions and references come from each grammar's `tags.scm` query. The upstream C and C++ queries find no references and tag only a function's name rather than its whole body, so symdex ships its own. Java and C# get extra patterns for constructors, enums, records, structs and properties. `.h` files are parsed as C++, which also handles plain C headers.
+Definitions and references come from each grammar's `tags.scm` query. For JS/TS, Python and Go, a function passed as a value (`addEventListener('resize', onResize)`) also counts as a reference. For JS/TS, Go and Rust, a small extra query finds multi-line anonymous functions passed to calls (`onMount(() => {...})`, `t.Run(name, func...)`, `thread::spawn(|| {...})`), so references inside them report `in onMount callback` instead of nothing. The upstream C and C++ queries find no references and tag only a function's name rather than its whole body, so symdex ships its own. Java and C# get extra patterns for constructors, enums, records, structs and properties. `.h` files are parsed as C++, which also handles plain C headers.
 
 Adding a language takes one grammar crate and one entry in [`src/lang.rs`](src/lang.rs). Each query is compiled the first time a file of that language is seen, so a repo only pays startup cost for the languages it contains.
 
@@ -117,7 +125,7 @@ Adding a language takes one grammar crate and one entry in [`src/lang.rs`](src/l
 1. **Walk:** the [`ignore`](https://crates.io/crates/ignore) crate, the same walker ripgrep uses, lists files and respects `.gitignore`.
 2. **Diff against the last index:** files whose size and mtime match are reused as-is.
 3. **Parse in parallel:** [`rayon`](https://crates.io/crates/rayon) gives each worker thread its own `TagsContext`. [`tree-sitter-tags`](https://crates.io/crates/tree-sitter-tags) yields each definition or reference with its name position and the line span of the whole node.
-4. **Save:** the result is written atomically to `.symdex/index.json`.
+4. **Save:** the result is written atomically to `.symdex/index.json`, along with a fingerprint of the symdex version and every language's queries. When the fingerprint changes (after an upgrade), the whole index is rebuilt rather than mixing old and new extraction rules.
 
 `impact` parses `git diff -U0 REV`, so brand-new untracked files aren't counted until they're added with `git add`. A definition counts as changed when any changed line falls inside its span. Its callers are the references with the same name, excluding references inside the definition itself.
 
