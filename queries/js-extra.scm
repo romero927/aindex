@@ -26,3 +26,6 @@
 (import_specifier name: (identifier) @name) @reference.import
 (export_specifier name: (identifier) @name) @reference.export
 (export_statement value: (identifier) @name) @reference.export
+; A capitalized object used as a namespace or class (issue #4): `Card` in `Card.Body({})`,
+; `Widget.create()`. Lowercase objects (`console.log`, `x.y`) are left out to keep the index small.
+(member_expression object: (identifier) @name (#match? @name "^[A-Z]")) @reference.object

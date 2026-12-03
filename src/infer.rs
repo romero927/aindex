@@ -844,4 +844,46 @@ mod jsx_tests {
         );
         assert_eq!(at("createSite"), ["t.js:1:6 value"]);
     }
+
+    /// Issue #4: closing tags, and the object of member-form tags and calls.
+    #[test]
+    fn jsx_closing_tags_and_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = "import { Card } from './Card';\nexport const Page = () => (\n  <Card>\n    <Card.Body>\n      text\n    </Card.Body>\n  </Card>\n);\nexport const Empty = () => <Card />;\nCard.Body({});\n";
+        std::fs::write(
+            dir.path().join("Card.jsx"),
+            "export const Card = ({ children }) => <section>{children}</section>;\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Page.jsx"), page).unwrap();
+        std::fs::write(dir.path().join("Page.tsx"), page).unwrap();
+        let (idx, _) = Index::build(dir.path(), None).unwrap();
+        let at = |name: &str, file: &str| -> Vec<String> {
+            query::refs(&idx, name)
+                .iter()
+                .filter(|h| h.path == file)
+                .map(|h| format!("{}:{} {}", h.line, h.col, h.kind))
+                .collect()
+        };
+        for f in ["Page.jsx", "Page.tsx"] {
+            assert_eq!(
+                at("Card", f),
+                [
+                    "1:10 import",
+                    "3:4 jsx",
+                    "4:6 jsx",
+                    "6:7 jsx-close",
+                    "7:5 jsx-close",
+                    "9:29 jsx",
+                    "10:1 object"
+                ],
+                "{f}"
+            );
+            assert_eq!(
+                at("Body", f),
+                ["4:11 jsx", "6:12 jsx-close", "10:6 call"],
+                "{f}"
+            );
+        }
+    }
 }

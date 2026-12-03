@@ -96,7 +96,8 @@ fn build() -> Vec<Lang> {
             "javascript",
             &["js", "jsx", "mjs", "cjs"],
             tree_sitter_javascript::LANGUAGE.into(),
-            &[tree_sitter_javascript::TAGS_QUERY, js_extra, jsx_extra],
+            // JSX first: where both match a name (`Card` in `<Card.Body>`), the first kind wins.
+            &[tree_sitter_javascript::TAGS_QUERY, jsx_extra, js_extra],
         )
         .with_scopes(js_scopes),
         lang(
@@ -110,7 +111,7 @@ fn build() -> Vec<Lang> {
             "tsx",
             &["tsx"],
             tree_sitter_typescript::LANGUAGE_TSX.into(),
-            &[ts[0], ts[1], ts[2], jsx_extra],
+            &[ts[0], ts[1], jsx_extra, ts[2]],
         )
         .with_scopes(js_scopes),
         lang(
