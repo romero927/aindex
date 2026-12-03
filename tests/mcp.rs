@@ -215,6 +215,11 @@ fn depth_two_and_text_check() {
     .unwrap();
     fs::write(dir.path().join("notes.md"), "frame is called by tick\n").unwrap();
     fs::write(
+        dir.path().join("x.html"),
+        "<button onclick=\"tick()\">go</button>\n",
+    )
+    .unwrap();
+    fs::write(
         dir.path().join("b.js"),
         "import { frame } from './a.js';\n\
          function scene() {\n  function draw() {\n    frame();\n  }\n  draw();\n  return { draw };\n}\n\
@@ -225,7 +230,11 @@ fn depth_two_and_text_check() {
     let mut s = Server::start(dir.path());
     let (text, _) = s.call("find_symbol", json!({ "name": "frame", "depth": 2 }));
     assert!(
-        text.contains("tick (function a.js:2), 1 refs:\n    a.js:6  in start\n"),
+        text.contains(
+            "tick (function a.js:2), 1 refs:\n    a.js:6  in start\n    \
+             text: notes.md:1  | frame is called by tick\n    \
+             text: x.html:1  | <button onclick=\"tick()\">go</button>\n  draw"
+        ),
         "{text}"
     );
     // The nested draw: called in its own scene, not by other's draw() call.

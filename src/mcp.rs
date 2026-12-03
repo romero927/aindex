@@ -250,16 +250,22 @@ fn limited(
 
 /// The depth-2 section of find_symbol. Lines are kept short (no source excerpt): this
 /// section is for following the call chain, and can cover many functions.
-fn format_callers(idx: &Index, callers: Vec<query::Callers>) -> String {
+fn format_callers<'s>(
+    idx: &Index,
+    callers: &[query::Callers],
+    total: usize,
+    lines_for: &dyn Fn(&str) -> Vec<&'s text::Line>,
+    complete: bool,
+) -> String {
     let mut out = format!(
-        "callers of the definitions above that reference it ({}):\n",
-        callers.len()
+        "callers of the definitions above that reference it ({}); each also gets a text \
+         check, and no `text:` line means no other line mentions it:\n",
+        total
     );
     if callers.is_empty() {
         out.push_str("  none (every reference is at top level)\n");
     }
-    let total = callers.len();
-    for c in callers.into_iter().take(DEPTH2_DEFS) {
+    for c in callers {
         let name = query::qualified(c.def.container.as_deref(), &c.def.name);
         out.push_str(&format!(
             "  {name} ({} {}:{}), {} refs{}\n",
@@ -282,12 +288,45 @@ fn format_callers(idx: &Index, callers: Vec<query::Callers>) -> String {
                 c.refs.len() - DEPTH2_REFS
             ));
         }
+        // Lines naming this function that are neither its definition nor a listed reference:
+        // template markup, strings, exports, files too big to index.
+        let listed: HashSet<(&str, usize)> =
+            c.refs.iter().map(|h| (h.path.as_str(), h.line)).collect();
+        let member = format!(".{}", c.def.name);
+        let other: Vec<&text::Line> = lines_for(&c.def.name)
+            .into_iter()
+            .filter(|l| !(l.path == c.def.path && l.line == c.def.line))
+            .filter(|l| !listed.contains(&(l.path.as_str(), l.line)))
+            .filter(|l| !is_import(&l.code))
+            // A nested function is only reachable inside its enclosing function, or as a
+            // member (`scene?.flip()`) of something that function returned.
+            .filter(|l| match c.outer {
+                Some((from, to)) => {
+                    (l.path == c.def.path && from <= l.line && l.line <= to)
+                        || l.code.contains(&member)
+                }
+                None => true,
+            })
+            .collect();
+        for l in other.iter().take(3) {
+            out.push_str(&format!("    text: {}:{}  | {}\n", l.path, l.line, l.code));
+        }
+        if other.len() > 3 {
+            out.push_str(&format!(
+                "    text: ... {} more lines (grep -w {})\n",
+                other.len() - 3,
+                c.def.name
+            ));
+        }
     }
     if total > DEPTH2_DEFS {
         out.push_str(&format!(
             "  ... {} more definitions (query them by name)\n",
             total - DEPTH2_DEFS
         ));
+    }
+    if !complete {
+        out.push_str("  (text checks stopped early in this large repository; grep to confirm)\n");
     }
     out
 }
@@ -337,19 +376,24 @@ fn by_file(lines: &[&text::Line]) -> String {
 
 /// The text check at the end of find_symbol: lines mentioning the word that the symbol
 /// results above did not already list.
-fn format_text_check(word: &str, scan: &text::Scan, covered: &HashSet<(String, usize)>) -> String {
-    let (imports, other): (Vec<&text::Line>, Vec<&text::Line>) = scan
-        .lines
+fn format_text_check(
+    word: &str,
+    lines: &[&text::Line],
+    complete: bool,
+    covered: &HashSet<(String, usize)>,
+) -> String {
+    let (imports, other): (Vec<&text::Line>, Vec<&text::Line>) = lines
         .iter()
+        .copied()
         .filter(|l| !covered.contains(&(l.path.clone(), l.line)))
         .partition(|l| is_import(&l.code));
-    if scan.complete && imports.is_empty() && other.is_empty() {
+    if complete && imports.is_empty() && other.is_empty() {
         return format!(
             "text check: no other line in the repository contains the word `{word}` \
              (whole-word search of every file git does not ignore), so nothing is missing above\n"
         );
     }
-    let mut out = if scan.complete {
+    let mut out = if complete {
         format!(
             "text check (whole-word search of every file git does not ignore): {} other \
              lines contain `{word}`",
@@ -415,9 +459,21 @@ impl Aindex {
                 .chain(&refs)
                 .map(|h| (h.path.clone(), h.line))
                 .collect();
-            let callers = (args.depth.unwrap_or(1) >= 2).then(|| query::callers_of(idx, &refs));
+            let callers =
+                (args.depth.unwrap_or(1) >= 2).then(|| query::callers_of(idx, &refs, DEPTH2_DEFS));
             let word = crate::resolve::split_qualified(&args.name).1;
-            let scan = text::search(root, word);
+            // One pass over the files for the symbol and, at depth 2, each caller's name.
+            let mut words = vec![word];
+            for c in callers.iter().flat_map(|(c, _)| c) {
+                if !words.contains(&c.def.name.as_str()) {
+                    words.push(&c.def.name);
+                }
+            }
+            let scan = text::search(root, &words);
+            let lines_for = |w: &str| -> Vec<&text::Line> {
+                let i = words.iter().position(|x| *x == w);
+                scan.lines.iter().filter(|l| Some(l.word) == i).collect()
+            };
             let mut out = format!(
                 "definitions ({}):\n{}references ({}):\n{}",
                 defs.len(),
@@ -425,10 +481,21 @@ impl Aindex {
                 refs.len(),
                 limited(idx, root, refs, args.limit, NO_REFS)
             );
-            if let Some(callers) = callers {
-                out.push_str(&format_callers(idx, callers));
+            if let Some((callers, total)) = &callers {
+                out.push_str(&format_callers(
+                    idx,
+                    callers,
+                    *total,
+                    &lines_for,
+                    scan.complete,
+                ));
             }
-            out.push_str(&format_text_check(word, &scan, &covered));
+            out.push_str(&format_text_check(
+                word,
+                &lines_for(word),
+                scan.complete,
+                &covered,
+            ));
             Ok(out)
         })
         .await

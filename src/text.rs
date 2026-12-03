@@ -7,13 +7,15 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use memchr::memmem::Finder;
+use aho_corasick::AhoCorasick;
 
 use crate::index::rel_key;
 
-/// One line containing the word.
+/// One line containing a word.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
+    /// Index of the word in the list searched for.
+    pub word: usize,
     pub path: String,
     pub line: usize,
     pub code: String,
@@ -33,13 +35,17 @@ const MAX_CODE: usize = 160;
 /// How much of a file is checked for NUL bytes to decide it is binary (as ripgrep does).
 const BINARY_PROBE: usize = 8 * 1024;
 
-/// Every line under `root` containing `word` as a whole word, like `grep -rw`.
-pub fn search(root: &Path, word: &str) -> Scan {
+/// Every line under `root` containing one of `words` as a whole word, like `grep -rw`, in
+/// one pass over the files. A line containing two of the words appears once for each.
+pub fn search(root: &Path, words: &[&str]) -> Scan {
     let deadline = Instant::now() + BUDGET;
-    let finder = Finder::new(word.as_bytes()).into_owned();
+    let words: Vec<&str> = words.iter().copied().filter(|w| !w.is_empty()).collect();
     let lines = Mutex::new(Vec::new());
     let stopped = AtomicBool::new(false);
-    if !word.is_empty() {
+    if let Some(finder) = (!words.is_empty())
+        .then(|| AhoCorasick::new(&words).ok())
+        .flatten()
+    {
         ignore::WalkBuilder::new(root).build_parallel().run(|| {
             let (finder, lines, stopped) = (finder.clone(), &lines, &stopped);
             Box::new(move |e| {
@@ -61,7 +67,8 @@ pub fn search(root: &Path, word: &str) -> Scan {
                     let path =
                         rel_key(root, e.path()).unwrap_or_else(|| e.path().display().to_string());
                     let mut all = lines.lock().unwrap_or_else(|e| e.into_inner());
-                    all.extend(found.into_iter().map(|(line, code)| Line {
+                    all.extend(found.into_iter().map(|(word, line, code)| Line {
+                        word,
                         path: path.clone(),
                         line,
                         code,
@@ -72,7 +79,7 @@ pub fn search(root: &Path, word: &str) -> Scan {
         });
     }
     let mut lines = lines.into_inner().unwrap_or_else(|e| e.into_inner());
-    lines.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+    lines.sort_by(|a, b| (&a.path, a.line, a.word).cmp(&(&b.path, b.line, b.word)));
     Scan {
         lines,
         complete: !stopped.into_inner(),
@@ -85,31 +92,42 @@ fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
-/// (line number, trimmed line) for each line of `data` containing the word.
-fn matches(finder: &Finder, data: &[u8]) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
+/// (word index, line number, trimmed line) for each line of `data` containing a word, once
+/// per word and line.
+fn matches(finder: &AhoCorasick, data: &[u8]) -> Vec<(usize, usize, String)> {
+    let mut out: Vec<(usize, usize, String)> = Vec::new();
     if memchr::memchr(0, &data[..data.len().min(BINARY_PROBE)]).is_some() {
         return out;
     }
-    let len = finder.needle().len();
     let (mut line, mut counted) = (1, 0);
-    let mut last_line = 0;
-    for pos in finder.find_iter(data) {
+    // Overlapping, so `run` is still found in `run_x run` when `run_x` is also a word.
+    for m in finder.find_overlapping_iter(data) {
+        let (pos, word) = (m.start(), m.pattern().as_usize());
         let before = pos.checked_sub(1).map(|i| data[i]);
-        let after = data.get(pos + len).copied();
+        let after = data.get(m.end()).copied();
         if before.is_some_and(is_word) || after.is_some_and(is_word) {
             continue;
         }
-        line += memchr::memchr_iter(b'\n', &data[counted..pos]).count();
+        // Overlapping matches come in order of their end, so a start can move backwards.
+        if pos >= counted {
+            line += memchr::memchr_iter(b'\n', &data[counted..pos]).count();
+        } else {
+            line -= memchr::memchr_iter(b'\n', &data[pos..counted]).count();
+        }
         counted = pos;
-        if line == last_line {
+        if out
+            .iter()
+            .rev()
+            .take_while(|o| o.1 == line)
+            .any(|o| o.0 == word)
+        {
             continue;
         }
-        last_line = line;
         let start = memchr::memrchr(b'\n', &data[..pos]).map_or(0, |i| i + 1);
         let end = memchr::memchr(b'\n', &data[pos..]).map_or(data.len(), |i| pos + i);
-        out.push((line, excerpt(&data[start..end])));
+        out.push((word, line, excerpt(&data[start..end])));
     }
+    out.sort_by_key(|o| (o.1, o.0));
     out
 }
 
@@ -131,7 +149,21 @@ mod tests {
     use super::*;
 
     fn found(data: &str, word: &str) -> Vec<(usize, String)> {
-        matches(&Finder::new(word.as_bytes()), data.as_bytes())
+        matches(&AhoCorasick::new([word]).unwrap(), data.as_bytes())
+            .into_iter()
+            .map(|(_, line, code)| (line, code))
+            .collect()
+    }
+
+    #[test]
+    fn several_words_in_one_pass() {
+        let ac = AhoCorasick::new(["run", "run_x", "go"]).unwrap();
+        let got: Vec<_> = matches(&ac, b"go\nrun_x run\nrunning\ngo run\n")
+            .into_iter()
+            .map(|(w, l, _)| (w, l))
+            .collect();
+        // (word, line), by line then word; `running` is not a whole word.
+        assert_eq!(got, [(2, 1), (0, 2), (1, 2), (0, 4), (2, 4)]);
     }
 
     #[test]
@@ -162,7 +194,7 @@ mod tests {
         std::fs::write(dir.path().join("out/x.js"), "setPalette()\n").unwrap();
         std::fs::write(dir.path().join("a.json"), "{\"fn\": \"setPalette\"}\n").unwrap();
         std::fs::write(dir.path().join("b.md"), "intro\nsee setPalette\n").unwrap();
-        let scan = search(dir.path(), "setPalette");
+        let scan = search(dir.path(), &["setPalette"]);
         assert!(scan.complete);
         let at: Vec<_> = scan
             .lines

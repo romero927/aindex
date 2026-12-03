@@ -15,6 +15,7 @@ dependencies = [
 name = "aindex"
 version = "0.5.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "clap",
  "ignore",

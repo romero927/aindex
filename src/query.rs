@@ -144,14 +144,18 @@ pub fn refs(idx: &Index, name: &str) -> Vec<Hit> {
 pub struct Callers {
     pub def: Hit,
     pub refs: Vec<Hit>,
+    /// For a function nested in another function, that function's lines: the only place
+    /// it can be called by its bare name.
+    pub outer: Option<(usize, usize)>,
 }
 
 /// One more hop up the call graph: for each named definition that one of `refs` sits in
 /// (the innermost function, method or type around it), the references to that definition.
-pub fn callers_of(idx: &Index, refs: &[Hit]) -> Vec<Callers> {
-    let resolver = Resolver::new(idx);
+/// Only the first `max` definitions get their references looked up; the second value is how
+/// many definitions there are in all.
+pub fn callers_of(idx: &Index, refs: &[Hit], max: usize) -> (Vec<Callers>, usize) {
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let mut defs = Vec::new();
     for r in refs {
         let Some(def) = idx.files.get(&r.path).and_then(|f| {
             f.definitions()
@@ -160,41 +164,53 @@ pub fn callers_of(idx: &Index, refs: &[Hit]) -> Vec<Callers> {
         }) else {
             continue;
         };
-        if !seen.insert((r.path.clone(), def.line, def.col)) {
-            continue;
+        if seen.insert((r.path.as_str(), def.line, def.col)) {
+            defs.push((r.path.as_str(), def));
         }
-        let target = Resolver::target_of(&def);
-        // A function nested in another function (a JS closure, a Python inner def) can only be
-        // called by its bare name inside that function; bare calls elsewhere are to other
-        // functions with the same name. Qualified references are left to the resolver.
-        let outer = idx.files.get(&r.path).and_then(|f| {
-            f.definitions()
-                .filter(|o| !is_type_kind(o.kind))
-                .filter(|o| o.start_line <= def.start_line && def.end_line <= o.end_line)
-                .filter(|o| (o.line, o.col) != (def.line, def.col))
-                .max_by_key(|o| o.end_line - o.start_line)
-                .map(|o| (o.start_line, o.end_line))
-        });
-        let refs = idx
-            .named(def.name)
-            .filter(|(_, s)| s.role == Role::Ref)
-            .filter(|(p, s)| resolver.may_target(p, s, target))
-            // Not recursion or other mentions inside the definition itself.
-            .filter(|(p, s)| !(*p == r.path && def.start_line <= s.line && s.line <= def.end_line))
-            .filter(|(p, s)| match outer {
-                Some((from, to)) if s.qualifier.is_none() => {
-                    *p == r.path && from <= s.line && s.line <= to
-                }
-                _ => true,
-            })
-            .map(|(p, s)| Hit::new(p, &s))
-            .collect();
-        out.push(Callers {
-            def: Hit::new(&r.path, &def),
-            refs,
-        });
     }
-    out
+    let total = defs.len();
+    let resolver = Resolver::new(idx);
+    let out = defs
+        .into_iter()
+        .take(max)
+        .map(|(path, def)| {
+            let target = Resolver::target_of(&def);
+            // A function nested in another function (a JS closure, a Python inner def) can
+            // only be called by its bare name inside that function; bare calls elsewhere are
+            // to other functions with the same name. Qualified references are left to the
+            // resolver.
+            let outer = idx.files.get(path).and_then(|f| {
+                f.definitions()
+                    .filter(|o| !is_type_kind(o.kind))
+                    .filter(|o| o.start_line <= def.start_line && def.end_line <= o.end_line)
+                    .filter(|o| (o.line, o.col) != (def.line, def.col))
+                    .max_by_key(|o| o.end_line - o.start_line)
+                    .map(|o| (o.start_line, o.end_line))
+            });
+            let refs = idx
+                .named(def.name)
+                .filter(|(_, s)| s.role == Role::Ref)
+                .filter(|(p, s)| resolver.may_target(p, s, target))
+                // Not recursion or other mentions inside the definition itself.
+                .filter(|(p, s)| {
+                    !(*p == path && def.start_line <= s.line && s.line <= def.end_line)
+                })
+                .filter(|(p, s)| match outer {
+                    Some((from, to)) if s.qualifier.is_none() => {
+                        *p == path && from <= s.line && s.line <= to
+                    }
+                    _ => true,
+                })
+                .map(|(p, s)| Hit::new(p, &s))
+                .collect();
+            Callers {
+                def: Hit::new(path, &def),
+                refs,
+                outer,
+            }
+        })
+        .collect();
+    (out, total)
 }
 
 /// Definitions in `file`, which may be absolute or relative to the current directory.
