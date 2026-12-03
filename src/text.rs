@@ -1,6 +1,6 @@
 //! Whole-word text search over the repository, so an agent can tell whether symbol results
-//! are complete without running grep itself. It searches what ripgrep (and so Claude Code's
-//! Grep tool) would: every file not ignored by git, skipping hidden and binary files.
+//! are complete without running grep itself. It searches what `git grep --untracked` would:
+//! every file not ignored by git, hidden ones included, skipping binary files.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -46,7 +46,7 @@ pub fn search(root: &Path, words: &[&str]) -> Scan {
         .then(|| AhoCorasick::new(&words).ok())
         .flatten()
     {
-        ignore::WalkBuilder::new(root).build_parallel().run(|| {
+        crate::index::walker(root).build_parallel().run(|| {
             let (finder, lines, stopped) = (finder.clone(), &lines, &stopped);
             Box::new(move |e| {
                 if Instant::now() > deadline {
@@ -86,10 +86,26 @@ pub fn search(root: &Path, words: &[&str]) -> Scan {
     }
 }
 
-/// Word characters for `grep -w`: letters, digits and `_`. Non-ASCII bytes count as word
-/// characters too, so a match inside a Unicode identifier is not a whole word.
-fn is_word(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+/// Word characters for `grep -w`: letters, digits and `_`, Unicode ones included (so a
+/// match inside `caférun` is not a whole word, but one next to `—` or `“` is).
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The character ending just before `pos`, if it decodes.
+fn char_before(data: &[u8], pos: usize) -> Option<char> {
+    let from = pos.saturating_sub(4);
+    (from..pos)
+        .find_map(|i| std::str::from_utf8(&data[i..pos]).ok())
+        .and_then(|s| s.chars().next_back())
+}
+
+/// The character starting at `pos`, if it decodes.
+fn char_at(data: &[u8], pos: usize) -> Option<char> {
+    let to = (pos + 4).min(data.len());
+    (pos + 1..=to)
+        .find_map(|i| std::str::from_utf8(&data[pos..i]).ok())
+        .and_then(|s| s.chars().next())
 }
 
 /// (word index, line number, trimmed line) for each line of `data` containing a word, once
@@ -103,9 +119,9 @@ fn matches(finder: &AhoCorasick, data: &[u8]) -> Vec<(usize, usize, String)> {
     // Overlapping, so `run` is still found in `run_x run` when `run_x` is also a word.
     for m in finder.find_overlapping_iter(data) {
         let (pos, word) = (m.start(), m.pattern().as_usize());
-        let before = pos.checked_sub(1).map(|i| data[i]);
-        let after = data.get(m.end()).copied();
-        if before.is_some_and(is_word) || after.is_some_and(is_word) {
+        if char_before(data, pos).is_some_and(is_word)
+            || char_at(data, m.end()).is_some_and(is_word)
+        {
             continue;
         }
         // Overlapping matches come in order of their end, so a start can move backwards.
@@ -179,6 +195,7 @@ mod tests {
             ]
         );
         assert!(found("caf\u{e9}run()", "run").is_empty());
+        assert_eq!(found("\u{201c}run\u{201d} \u{2014}run", "run").len(), 1);
         assert!(
             found("run\0()", "run").is_empty(),
             "binary files are skipped"
@@ -194,6 +211,9 @@ mod tests {
         std::fs::write(dir.path().join("out/x.js"), "setPalette()\n").unwrap();
         std::fs::write(dir.path().join("a.json"), "{\"fn\": \"setPalette\"}\n").unwrap();
         std::fs::write(dir.path().join("b.md"), "intro\nsee setPalette\n").unwrap();
+        std::fs::create_dir(dir.path().join(".github")).unwrap();
+        std::fs::write(dir.path().join(".github/ci.yml"), "run: setPalette\n").unwrap();
+        std::fs::write(dir.path().join(".git/HEAD"), "setPalette\n").unwrap();
         let scan = search(dir.path(), &["setPalette"]);
         assert!(scan.complete);
         let at: Vec<_> = scan
@@ -201,6 +221,6 @@ mod tests {
             .iter()
             .map(|l| (l.path.as_str(), l.line))
             .collect();
-        assert_eq!(at, [("a.json", 1), ("b.md", 2)]);
+        assert_eq!(at, [(".github/ci.yml", 1), ("a.json", 1), ("b.md", 2)]);
     }
 }

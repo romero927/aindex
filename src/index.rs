@@ -15,6 +15,19 @@ use crate::lang::{self, Lang};
 
 const INDEX_VERSION: u32 = 3;
 pub const INDEX_DIR: &str = ".aindex";
+
+/// The files git would see: `.gitignore` is respected, but hidden files and folders
+/// (`.github/`, `.eslint-plugin-local/`) are included, unlike ripgrep's default. Only `.git`
+/// and aindex's own folders are skipped.
+pub fn walker(root: &Path) -> ignore::WalkBuilder {
+    let mut w = ignore::WalkBuilder::new(root);
+    w.hidden(false).filter_entry(|e| {
+        let n = e.file_name();
+        !(e.file_type().is_some_and(|t| t.is_dir())
+            && (n == ".git" || n == INDEX_DIR || n == LEGACY_DIR))
+    });
+    w
+}
 /// Where the index lived before the project was renamed from symdex.
 const LEGACY_DIR: &str = ".symdex";
 const INDEX_FILE: &str = "index.bin";
@@ -379,7 +392,7 @@ impl Index {
         let problems = std::sync::Mutex::new(Problems::default());
         // Walk in parallel: on large repos stat-ing every file is most of a no-op refresh.
         let found = std::sync::Mutex::new(Vec::new());
-        ignore::WalkBuilder::new(root).build_parallel().run(|| {
+        walker(root).build_parallel().run(|| {
             let (found, problems) = (&found, &problems);
             Box::new(move |e| {
                 match e {
