@@ -224,7 +224,8 @@ fn depth_two_and_text_check() {
         "import { frame } from './a.js';\n\
          function scene() {\n  function draw() {\n    frame();\n  }\n  draw();\n  return { draw };\n}\n\
          function other() {\n  function draw() {}\n  draw();\n}\n\
-         scene().draw();\n",
+         scene().draw();\n\
+         const longLineSoTheExcerptIsCutBeforeTheCall = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; scene()[\"draw\"]();\n",
     )
     .unwrap();
     let mut s = Server::start(dir.path());
@@ -242,11 +243,39 @@ fn depth_two_and_text_check() {
         text.contains("draw (function b.js:3), 1 refs:\n    b.js:6  in scene\n"),
         "{text}"
     );
+    // A member call is kept even when it is past the excerpt or a string key; other's
+    // draw lines are counted, not silently dropped.
+    assert!(
+        text.contains("    text: b.js:13  | scene().draw();\n    text: b.js:14  | const longLine")
+            && text
+                .contains("    text: 2 lines outside its enclosing function also contain `draw`"),
+        "{text}"
+    );
     assert!(
         text.contains(
             "3 other lines contain `frame`; 1 are imports/exports (in b.js (1)); 2 others"
         ) && text.contains("a.js:9  | const msg = 'frame';")
             && text.contains("notes.md:1  | frame is called by tick"),
+        "{text}"
+    );
+}
+
+#[test]
+fn text_check_admits_results_cut_by_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join(".git")).unwrap();
+    fs::write(
+        dir.path().join("a.js"),
+        "function go() {}\ngo();\ngo();\ngo();\n",
+    )
+    .unwrap();
+    let mut s = Server::start(dir.path());
+    let (text, _) = s.call("find_symbol", json!({ "name": "go", "limit": 1 }));
+    assert!(
+        text.contains("... 2 more (raise `limit` to see them)")
+            && text.contains(
+                "nothing is missing beyond the results above and those cut off by `limit`"
+            ),
         "{text}"
     );
 }

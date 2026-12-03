@@ -19,12 +19,16 @@ pub struct Line {
     pub path: String,
     pub line: usize,
     pub code: String,
+    /// The word is accessed as a member or key somewhere on the line (`x.word`, `x?.word`,
+    /// `x["word"]`), judged on the whole line rather than the shortened `code`.
+    pub member: bool,
 }
 
 pub struct Scan {
     /// Matching lines, sorted by path then line.
     pub lines: Vec<Line>,
-    /// False when the search stopped early (time budget), so `lines` may be missing some.
+    /// False when the search stopped early (time budget) or a file or folder could not be
+    /// read, so `lines` may be missing some.
     pub complete: bool,
 }
 
@@ -54,12 +58,14 @@ pub fn search(root: &Path, words: &[&str]) -> Scan {
                     return ignore::WalkState::Quit;
                 }
                 let Ok(e) = e else {
+                    stopped.store(true, Ordering::Relaxed);
                     return ignore::WalkState::Continue;
                 };
                 if !e.file_type().is_some_and(|t| t.is_file()) {
                     return ignore::WalkState::Continue;
                 }
                 let Ok(data) = std::fs::read(e.path()) else {
+                    stopped.store(true, Ordering::Relaxed);
                     return ignore::WalkState::Continue;
                 };
                 let found = matches(&finder, &data);
@@ -67,11 +73,12 @@ pub fn search(root: &Path, words: &[&str]) -> Scan {
                     let path =
                         rel_key(root, e.path()).unwrap_or_else(|| e.path().display().to_string());
                     let mut all = lines.lock().unwrap_or_else(|e| e.into_inner());
-                    all.extend(found.into_iter().map(|(word, line, code)| Line {
+                    all.extend(found.into_iter().map(|(word, line, code, member)| Line {
                         word,
                         path: path.clone(),
                         line,
                         code,
+                        member,
                     }));
                 }
                 ignore::WalkState::Continue
@@ -108,10 +115,19 @@ fn char_at(data: &[u8], pos: usize) -> Option<char> {
         .and_then(|s| s.chars().next())
 }
 
-/// (word index, line number, trimmed line) for each line of `data` containing a word, once
-/// per word and line.
-fn matches(finder: &AhoCorasick, data: &[u8]) -> Vec<(usize, usize, String)> {
-    let mut out: Vec<(usize, usize, String)> = Vec::new();
+/// Whether the match at `pos` is a member access or string key: `.word`, `?.word`, `["word"]`.
+fn is_member(data: &[u8], pos: usize) -> bool {
+    match pos.checked_sub(1).map(|i| data[i]) {
+        Some(b'.') => true,
+        Some(b'"' | b'\'' | b'`') => pos >= 2 && data[pos - 2] == b'[',
+        _ => false,
+    }
+}
+
+/// (word index, line number, trimmed line, member) for each line of `data` containing a
+/// word, once per word and line.
+fn matches(finder: &AhoCorasick, data: &[u8]) -> Vec<(usize, usize, String, bool)> {
+    let mut out: Vec<(usize, usize, String, bool)> = Vec::new();
     if memchr::memchr(0, &data[..data.len().min(BINARY_PROBE)]).is_some() {
         return out;
     }
@@ -131,17 +147,19 @@ fn matches(finder: &AhoCorasick, data: &[u8]) -> Vec<(usize, usize, String)> {
             line -= memchr::memchr_iter(b'\n', &data[pos..counted]).count();
         }
         counted = pos;
-        if out
-            .iter()
+        let member = is_member(data, pos);
+        if let Some(o) = out
+            .iter_mut()
             .rev()
             .take_while(|o| o.1 == line)
-            .any(|o| o.0 == word)
+            .find(|o| o.0 == word)
         {
+            o.3 |= member;
             continue;
         }
         let start = memchr::memrchr(b'\n', &data[..pos]).map_or(0, |i| i + 1);
         let end = memchr::memchr(b'\n', &data[pos..]).map_or(data.len(), |i| pos + i);
-        out.push((word, line, excerpt(&data[start..end])));
+        out.push((word, line, excerpt(&data[start..end]), member));
     }
     out.sort_by_key(|o| (o.1, o.0));
     out
@@ -167,7 +185,7 @@ mod tests {
     fn found(data: &str, word: &str) -> Vec<(usize, String)> {
         matches(&AhoCorasick::new([word]).unwrap(), data.as_bytes())
             .into_iter()
-            .map(|(_, line, code)| (line, code))
+            .map(|(_, line, code, _)| (line, code))
             .collect()
     }
 
@@ -176,7 +194,7 @@ mod tests {
         let ac = AhoCorasick::new(["run", "run_x", "go"]).unwrap();
         let got: Vec<_> = matches(&ac, b"go\nrun_x run\nrunning\ngo run\n")
             .into_iter()
-            .map(|(w, l, _)| (w, l))
+            .map(|(w, l, _, _)| (w, l))
             .collect();
         // (word, line), by line then word; `running` is not a whole word.
         assert_eq!(got, [(2, 1), (0, 2), (1, 2), (0, 4), (2, 4)]);
@@ -195,6 +213,14 @@ mod tests {
             ]
         );
         assert!(found("caf\u{e9}run()", "run").is_empty());
+        let members: Vec<bool> = matches(
+            &AhoCorasick::new(["run"]).unwrap(),
+            b"run()\nx.run()\nx?.run()\nx[\"run\"]()\nf(\"run\")\nrun(); y.run\n",
+        )
+        .into_iter()
+        .map(|o| o.3)
+        .collect();
+        assert_eq!(members, [false, true, true, true, false, true]);
         assert_eq!(found("\u{201c}run\u{201d} \u{2014}run", "run").len(), 1);
         assert!(
             found("run\0()", "run").is_empty(),
@@ -214,6 +240,9 @@ mod tests {
         std::fs::create_dir(dir.path().join(".github")).unwrap();
         std::fs::write(dir.path().join(".github/ci.yml"), "run: setPalette\n").unwrap();
         std::fs::write(dir.path().join(".git/HEAD"), "setPalette\n").unwrap();
+        // ripgrep's `.ignore` is not git's: git still sees c.txt.
+        std::fs::write(dir.path().join(".ignore"), "c.txt\n").unwrap();
+        std::fs::write(dir.path().join("c.txt"), "setPalette\n").unwrap();
         let scan = search(dir.path(), &["setPalette"]);
         assert!(scan.complete);
         let at: Vec<_> = scan
@@ -221,6 +250,14 @@ mod tests {
             .iter()
             .map(|l| (l.path.as_str(), l.line))
             .collect();
-        assert_eq!(at, [(".github/ci.yml", 1), ("a.json", 1), ("b.md", 2)]);
+        assert_eq!(
+            at,
+            [
+                (".github/ci.yml", 1),
+                ("a.json", 1),
+                ("b.md", 2),
+                ("c.txt", 1)
+            ]
+        );
     }
 }

@@ -111,7 +111,7 @@ Every tool is marked read-only (`readOnlyHint`), so clients that auto-approve re
 
 Every line carries its source line and enclosing function, as in the CLI. `find_symbol`, `file_outline` and `diff_impact` set `_meta["anthropic/alwaysLoad"]`, so Claude Code loads them up front instead of deferring them behind a tool search, which would cost the agent a turn before its first lookup.
 
-`find_symbol` ends with a **text check**: a whole-word search of every file git doesn't ignore, the same set of files `grep -rw` or ripgrep would search. It lists the lines the symbol results didn't already cover: strings, comments, docs, config, files too big to index, and calls aindex couldn't tie to the definition. Import and export lines are only counted, by file. When nothing else turns up it says so, which is the grep confirmation an agent would otherwise spend a turn on:
+`find_symbol` ends with a **text check**: a whole-word search of every file git doesn't ignore, the files `git grep --untracked -w` would search (hidden files included; ripgrep's own `.ignore` files don't hide anything). It lists the lines the symbol results didn't already cover: strings, comments, docs, config, files too big to index, and calls aindex couldn't tie to the definition. Import and export lines are only counted, by file. When nothing else turns up it says so, which is the grep confirmation an agent would otherwise spend a turn on:
 
 ```
 definitions (1):
@@ -121,7 +121,7 @@ lib.go:5:25  call  Parse  in Use  | func Use() int { return Parse() }
 text check: no other line in the repository contains the word `Parse` (whole-word search of every file git does not ignore), so nothing is missing above
 ```
 
-The search takes about 0.1 s on vscode or kubernetes and gives up after 3 s, in which case it says so.
+The search takes about 0.1 s on vscode or kubernetes. It gives up after 3 s, or marks itself incomplete when a file can't be read, and then says to grep. It treats Unicode letters and digits as word characters, so it skips `run` inside `caféRun` where ASCII-only `git grep -w` would match. With `depth: 2`, lines naming a caller that sit outside that caller's enclosing function are counted rather than listed, since they usually name a different function with the same name.
 
 Results are plain text lines to keep them cheap in a model's context. Lists are capped at 200 by default, with a note saying how many were left out. The server keeps the index in memory and refreshes it incrementally before every call, so the agent's own edits show up straight away; changes are saved to disk in the background.
 
@@ -188,7 +188,7 @@ aindex is a fast first look, not the final word. Agents should treat it the way 
 - Languages it doesn't support, files over 1 MiB, and files ignored by `.gitignore` (vendored or generated code).
 - Dynamic uses: reflection, `getattr`, string-keyed dispatch, dependency injection by name.
 - Uses through import aliases and re-exports (`import { build as make }`), or an inherited method called as `self.name()` from a subclass when you ask for `Base.name`.
-- Types: two unrelated `run` methods on values of unknown type both match.
+- Types: two unrelated `run` methods on values of unknown type both match. The same holds one level up with `depth: 2`: callers are matched by name, so a same-named function in another file can show up as a caller.
 
 When a result is empty, looks incomplete, or has to be exhaustive (a rename, deleting "unused" code, a security fix), confirm with grep or an LSP. Over MCP, `find_symbol`'s text check is that grep for the name itself; for other patterns, grep. The MCP server tells agents this in its instructions, and empty results say what aindex can't see rather than just "none".
 

@@ -263,7 +263,9 @@ fn format_callers<'s>(
         total
     );
     if callers.is_empty() {
-        out.push_str("  none (every reference is at top level)\n");
+        out.push_str(
+            "  none (every reference is at top level or in an anonymous callback; see `in` above)\n",
+        );
     }
     for c in callers {
         let name = query::qualified(c.def.container.as_deref(), &c.def.name);
@@ -292,22 +294,20 @@ fn format_callers<'s>(
         // template markup, strings, exports, files too big to index.
         let listed: HashSet<(&str, usize)> =
             c.refs.iter().map(|h| (h.path.as_str(), h.line)).collect();
-        let member = format!(".{}", c.def.name);
-        let other: Vec<&text::Line> = lines_for(&c.def.name)
+        let (other, elsewhere): (Vec<&text::Line>, Vec<&text::Line>) = lines_for(&c.def.name)
             .into_iter()
             .filter(|l| !(l.path == c.def.path && l.line == c.def.line))
             .filter(|l| !listed.contains(&(l.path.as_str(), l.line)))
             .filter(|l| !is_import(&l.code))
             // A nested function is only reachable inside its enclosing function, or as a
-            // member (`scene?.flip()`) of something that function returned.
-            .filter(|l| match c.outer {
+            // member (`scene?.flip()`, `s["flip"]`) of something that function returned.
+            // Other lines most likely name another function; they are counted, not hidden.
+            .partition(|l| match c.outer {
                 Some((from, to)) => {
-                    (l.path == c.def.path && from <= l.line && l.line <= to)
-                        || l.code.contains(&member)
+                    (l.path == c.def.path && from <= l.line && l.line <= to) || l.member
                 }
                 None => true,
-            })
-            .collect();
+            });
         for l in other.iter().take(3) {
             out.push_str(&format!("    text: {}:{}  | {}\n", l.path, l.line, l.code));
         }
@@ -315,6 +315,15 @@ fn format_callers<'s>(
             out.push_str(&format!(
                 "    text: ... {} more lines (grep -w {})\n",
                 other.len() - 3,
+                c.def.name
+            ));
+        }
+        if !elsewhere.is_empty() {
+            out.push_str(&format!(
+                "    text: {} lines outside its enclosing function also contain `{}`, most \
+                 likely another function of that name (grep -w {})\n",
+                elsewhere.len(),
+                c.def.name,
                 c.def.name
             ));
         }
@@ -381,6 +390,7 @@ fn format_text_check(
     lines: &[&text::Line],
     complete: bool,
     covered: &HashSet<(String, usize)>,
+    cut: bool,
 ) -> String {
     let (imports, other): (Vec<&text::Line>, Vec<&text::Line>) = lines
         .iter()
@@ -390,7 +400,12 @@ fn format_text_check(
     if complete && imports.is_empty() && other.is_empty() {
         return format!(
             "text check: no other line in the repository contains the word `{word}` \
-             (whole-word search of every file git does not ignore), so nothing is missing above\n"
+             (whole-word search of every file git does not ignore), so nothing is missing {}\n",
+            if cut {
+                "beyond the results above and those cut off by `limit`"
+            } else {
+                "above"
+            }
         );
     }
     let mut out = if complete {
@@ -474,6 +489,7 @@ impl Aindex {
                 let i = words.iter().position(|x| *x == w);
                 scan.lines.iter().filter(|l| Some(l.word) == i).collect()
             };
+            let cut = defs.len().max(refs.len()) > args.limit.unwrap_or(DEFAULT_LIMIT).max(1);
             let mut out = format!(
                 "definitions ({}):\n{}references ({}):\n{}",
                 defs.len(),
@@ -495,6 +511,7 @@ impl Aindex {
                 &lines_for(word),
                 scan.complete,
                 &covered,
+                cut,
             ));
             Ok(out)
         })
