@@ -248,7 +248,9 @@ fn depth_two_and_text_check() {
     // The nested draw: called and returned (`{ draw }`) in its own scene, not by other's
     // draw() call.
     assert!(
-        text.contains("draw (function b.js:3), 2 refs:\n    b.js:6  in scene\n    b.js:7  in scene\n"),
+        text.contains(
+            "draw (function b.js:3), 2 refs:\n    b.js:6  in scene\n    b.js:7  in scene\n"
+        ),
         "{text}"
     );
     // A member call is kept even when it is past the excerpt or a string key; other's
@@ -260,9 +262,8 @@ fn depth_two_and_text_check() {
         "{text}"
     );
     assert!(
-        text.contains(
-            "2 other lines contain `frame`; 2 others"
-        ) && text.contains("a.js:9  | const msg = 'frame';")
+        text.contains("2 other lines contain `frame`; 2 others")
+            && text.contains("a.js:9  | const msg = 'frame';")
             && text.contains("notes.md:1  | frame is called by tick"),
         "{text}"
     );
