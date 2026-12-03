@@ -37,7 +37,15 @@ pub fn changed_lines(root: &Path, rev: &str) -> Result<BTreeMap<String, BTreeSet
     let out = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["diff", "-U0", "--no-color", "--relative", rev, "--"])
+        // Unquoted paths, so files like `café.rs` aren't dropped; fixed `a/` `b/` prefixes.
+        .args(["-c", "core.quotePath=false", "diff", "-U0", "--no-color"])
+        .args([
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--relative",
+            rev,
+            "--",
+        ])
         .output()
         .context("failed to run git")?;
     if !out.status.success() {
@@ -52,8 +60,11 @@ pub fn changed_lines(root: &Path, rev: &str) -> Result<BTreeMap<String, BTreeSet
 fn parse_diff(diff: &str) -> BTreeMap<String, BTreeSet<usize>> {
     let mut map: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     let mut current: Option<String> = None;
+    let mut prev = "";
     for line in diff.lines() {
-        if let Some(p) = line.strip_prefix("+++ ") {
+        let after_old_header = std::mem::replace(&mut prev, line).starts_with("--- ");
+        // A `+++` header always follows `---`; an added line `++ x` also starts with `+++ `.
+        if let Some(p) = line.strip_prefix("+++ ").filter(|_| after_old_header) {
             current = p.strip_prefix("b/").map(str::to_string); // None for /dev/null (deleted file)
         } else if let (Some(hunk), Some(path)) = (line.strip_prefix("@@ "), &current) {
             // "@@ -a,b +c,d @@" — we want the "+c,d" part.
@@ -152,5 +163,58 @@ diff --git a/gone.go b/gone.go
             vec![4, 5, 12, 21]
         );
         assert!(!m.contains_key("gone.go"));
+    }
+
+    /// Codex review: an added line `++ x` shows as `+++ x` under -U0 and must not switch files.
+    #[test]
+    fn added_line_that_looks_like_a_header() {
+        let diff = "\
+diff --git a/a.c b/a.c
+--- a/a.c
++++ b/a.c
+@@ -1,0 +2,2 @@
++++ x;
++y;
+@@ -9 +10 @@
+-a
++b
+";
+        let m = parse_diff(diff);
+        assert_eq!(m["a.c"].iter().copied().collect::<Vec<_>>(), vec![2, 3, 10]);
+    }
+
+    /// Codex review: git quotes non-ASCII paths by default, which hid their changes.
+    #[test]
+    fn non_ascii_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(p)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q"]);
+        std::fs::write(p.join("café.rs"), "fn a() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "i",
+        ]);
+        std::fs::write(p.join("café.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        let m = changed_lines(p, "HEAD").unwrap();
+        assert_eq!(m.keys().collect::<Vec<_>>(), ["café.rs"]);
     }
 }

@@ -4,7 +4,7 @@
 //! edited files gets up-to-date answers without calling a separate "reindex" tool.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -59,6 +59,15 @@ pub struct ImpactArgs {
     rev: Option<String>,
 }
 
+/// Saves run in the background; each carries a generation so an older snapshot never
+/// overwrites a newer one. A failed save is retried on the next call.
+#[derive(Default)]
+struct Saves {
+    lock: Mutex<()>,
+    generation: AtomicU64,
+    failed: AtomicBool,
+}
+
 #[derive(Clone)]
 pub struct Symdex {
     root: PathBuf,
@@ -67,9 +76,7 @@ pub struct Symdex {
     /// The index, kept in memory between calls and refreshed incrementally; the lock also
     /// serializes refreshes.
     index: Arc<Mutex<Option<Arc<Index>>>>,
-    /// Saves run in the background; each carries a generation so an older snapshot never
-    /// overwrites a newer one.
-    saves: Arc<(Mutex<()>, AtomicU64)>,
+    saves: Arc<Saves>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -118,7 +125,7 @@ impl Symdex {
 fn refresh(
     root: &Path,
     index: &Mutex<Option<Arc<Index>>>,
-    saves: &Arc<(Mutex<()>, AtomicU64)>,
+    saves: &Arc<Saves>,
 ) -> Result<Arc<Index>> {
     let mut slot = index.lock().unwrap_or_else(|e| e.into_inner());
     let prev = match slot.take() {
@@ -129,13 +136,16 @@ fn refresh(
     let (idx, stats) = Index::build(root, prev.as_deref())?;
     let idx = Arc::new(idx);
     *slot = Some(idx.clone());
-    if stats.changed() || !had_index {
-        let generation = saves.1.fetch_add(1, Ordering::SeqCst) + 1;
+    if stats.changed() || !had_index || saves.failed.swap(false, Ordering::SeqCst) {
+        let generation = saves.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (saves, snapshot, root) = (saves.clone(), idx.clone(), root.to_path_buf());
         std::thread::spawn(move || {
-            let _guard = saves.0.lock().unwrap_or_else(|e| e.into_inner());
-            if saves.1.load(Ordering::SeqCst) == generation {
-                let _ = snapshot.save(&root);
+            let _guard = saves.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if saves.generation.load(Ordering::SeqCst) == generation
+                && let Err(e) = snapshot.save(&root)
+            {
+                eprintln!("symdex: could not save the index (will retry): {e:#}");
+                saves.failed.store(true, Ordering::SeqCst);
             }
         });
     }

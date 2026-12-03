@@ -129,12 +129,13 @@ impl<'a> Resolver<'a> {
     pub fn may_target_any(&self, path: &str, r: &Sym<'a>, targets: &Targets) -> bool {
         let any_type = !targets.types.is_empty();
         match r.qualifier {
+            // Before receiver words: a type may itself be named `Me` or `cls`.
+            Some(q) if targets.types.contains(q) => true,
             Some(q) if SELF_WORDS.contains(&q) => self
                 .context_type(path, r.line)
                 .is_some_and(|c| targets.types.contains(c)),
             Some(q) if SUPER_WORDS.contains(&q) => any_type,
             Some("") => any_type,
-            Some(q) if targets.types.contains(q) => true,
             Some(q) => {
                 let known = self.types.contains(q);
                 (any_type && !known && !self.modules.contains(q)) || (targets.free && !known)
@@ -182,7 +183,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("a.rs"),
-            "mod m { pub fn run() {} }\nstruct A;\nstruct B;\nimpl A {\n    fn run(&self) {\n        self.run();\n        Self::run();\n        run();\n        m::run();\n        B::run();\n        x.run();\n        f().run();\n        super::run();\n    }\n}\nimpl B {\n    fn run() { run(); A::run(); }\n}\nfn run() {}\nfn main() { run(); A::run(); m::run(); }\n",
+            "mod m { pub fn run() {} }\nstruct Me;\nimpl Me { fn run() {} }\nfn me() { Me::run(); }\nstruct A;\nstruct B;\nimpl A {\n    fn run(&self) {\n        self.run();\n        Self::run();\n        run();\n        m::run();\n        B::run();\n        x.run();\n        f().run();\n        super::run();\n    }\n}\nimpl B {\n    fn run() { run(); A::run(); }\n}\nfn run() {}\nfn main() { run(); A::run(); m::run(); }\n",
         )
         .unwrap();
         std::fs::write(
@@ -197,7 +198,7 @@ mod tests {
             .filter(|(_, s)| s.role == crate::index::Role::Ref)
             .collect();
         assert!(refs.len() > 12);
-        let choices: [&[Option<&str>]; 7] = [
+        let choices: [&[Option<&str>]; 8] = [
             &[None],
             &[Some("A")],
             &[Some("B")],
@@ -205,6 +206,8 @@ mod tests {
             &[None, Some("A")],
             &[Some("A"), Some("B"), Some("C")],
             &[None, Some("m"), Some("Z")],
+            // Codex review: a type named like a receiver word.
+            &[Some("Me")],
         ];
         for list in choices {
             let mut t = Targets::default();

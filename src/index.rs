@@ -210,10 +210,13 @@ impl FileEntry {
 
     /// Symbols named `name`, without decoding the others.
     pub fn named(&self, name: &str) -> impl Iterator<Item = Sym<'_>> {
-        let id = self.id_of(name);
-        self.syms
-            .iter()
-            .filter(move |p| Some(p.name) == id)
+        // Most files don't contain the name at all: skip their records entirely.
+        let (id, syms) = match self.id_of(name) {
+            Some(id) => (id, &self.syms[..]),
+            None => (NONE, &[][..]),
+        };
+        syms.iter()
+            .filter(move |p| p.name == id)
             .map(|p| self.view(p))
     }
 }
@@ -315,12 +318,13 @@ impl Index {
         let reparsed: Vec<(String, Arc<FileEntry>)> = stale
             .into_par_iter()
             .map_init(TagsContext::new, |ctx, (rel, path, lang, mtime, size)| {
-                let symbols = match fs::read(&path) {
-                    Ok(src) => extract_file(ctx, lang, &src),
-                    Err(_) => Vec::new(),
-                };
-                (rel, Arc::new(FileEntry::new(mtime, size, symbols)))
+                // Unreadable right now: leave it out so the next refresh tries again, rather
+                // than caching "no symbols" under metadata that may never change.
+                let src = fs::read(&path).ok()?;
+                let symbols = extract_file(ctx, lang, &src);
+                Some((rel, Arc::new(FileEntry::new(mtime, size, symbols))))
             })
+            .flatten()
             .collect();
 
         let mut files = BTreeMap::new();
@@ -415,7 +419,7 @@ pub(crate) fn extract(ctx: &mut TagsContext, lang: &Lang, src: &[u8]) -> Vec<Sym
         }
         let kind = lang.config().syntax_type_name(t.syntax_type_id);
         if kind == "callback" {
-            // An anonymous function passed to a call; the "name" is the argument list.
+            // An anonymous function passed to a call; the "name" is the function itself.
             let (start, end) = (line_of(t.name_range.start), line_of(t.name_range.end - 1));
             if start == end
                 || syms
@@ -424,7 +428,20 @@ pub(crate) fn extract(ctx: &mut TagsContext, lang: &Lang, src: &[u8]) -> Vec<Sym
             {
                 continue;
             }
-            let callee = &src[t.range.start..t.name_range.start];
+            // The callee is the call's text up to its argument list: the earliest `(` that is
+            // still open where the function starts (`a(b).then(x, () => ...)` -> `a(b).then`).
+            let before = &src[t.range.start..t.name_range.start];
+            let mut open = Vec::new();
+            for (i, b) in before.iter().enumerate() {
+                match b {
+                    b'(' => open.push(i),
+                    b')' => {
+                        open.pop();
+                    }
+                    _ => {}
+                }
+            }
+            let callee = &before[..open.first().copied().unwrap_or(before.len())];
             let mut name: String = String::from_utf8_lossy(callee).split_whitespace().collect();
             if name.chars().count() > 40 {
                 name = format!("{}…", name.chars().take(40).collect::<String>());
@@ -641,7 +658,13 @@ fn line_starts(src: &[u8]) -> Vec<usize> {
 pub fn discover_root(start: &Path) -> Option<PathBuf> {
     start
         .ancestors()
-        .find(|d| d.join(".git").exists() || d.join(INDEX_DIR).join(INDEX_FILE).exists())
+        .find(|d| {
+            let dir = d.join(INDEX_DIR);
+            // `index.json`: the format before the binary index; still marks an opted-in root.
+            d.join(".git").exists()
+                || dir.join(INDEX_FILE).exists()
+                || dir.join("index.json").exists()
+        })
         .map(Path::to_path_buf)
 }
 
@@ -753,7 +776,7 @@ mod codec {
                 .map(|c| u32::from_le_bytes(*c))
                 .collect();
             anyhow::ensure!(
-                !offsets.is_empty()
+                offsets.first() == Some(&0)
                     && offsets.windows(2).all(|w| w[0] <= w[1])
                     && *offsets.last().unwrap() as usize == strings.len()
                     && offsets
@@ -784,18 +807,25 @@ mod codec {
                     ok(p.name) && ok(p.kind) && opt(p.container) && opt(p.qualifier) && p.role <= 2,
                     "bad symbol"
                 );
+                anyhow::ensure!(
+                    p.line >= 1 && p.start_line >= 1 && p.start_line <= p.end_line,
+                    "bad symbol position"
+                );
                 syms.push(p);
             }
-            files.insert(
-                path,
-                Arc::new(FileEntry {
-                    mtime_ns,
-                    size,
-                    strings,
-                    offsets,
-                    syms,
-                }),
+            let entry = FileEntry {
+                mtime_ns,
+                size,
+                strings,
+                offsets,
+                syms,
+            };
+            // Lookups binary-search the table, so it must be strictly sorted.
+            anyhow::ensure!(
+                (1..n_strings).all(|i| entry.string(i - 1) < entry.string(i)),
+                "unsorted string table"
             );
+            files.insert(path, Arc::new(entry));
         }
         anyhow::ensure!(r.0.is_empty(), "trailing data");
         Ok(Index { fingerprint, files })
@@ -902,6 +932,20 @@ mod tests {
             scopes,
             [("onMount callback", 1, 3), ("app.get callback", 4, 6)]
         );
+        // Codex review: the scope is the function, not every argument of the call.
+        let syms = symbols(
+            "js",
+            "register(\n  buildOptions(),\n  () => {\n    run();\n  },\n  function () {\n    stop();\n  }\n);\n",
+        );
+        let scopes: Vec<_> = syms
+            .iter()
+            .filter(|s| s.role == Role::Scope)
+            .map(|s| (s.name.as_str(), s.start_line, s.end_line))
+            .collect();
+        assert_eq!(
+            scopes,
+            [("register callback", 3, 5), ("register callback", 6, 8)]
+        );
         let go = symbols(
             "go",
             "package a\n\nfunc T(t *testing.T) {\n\tt.Run(\"x\", func(t *testing.T) {\n\t\thelper()\n\t})\n}\n",
@@ -1003,6 +1047,75 @@ func B() { B() }
         let mut extra = bytes.clone();
         extra.push(0);
         assert!(codec::decode(&extra).is_err());
+    }
+
+    /// Codex review: a corrupt index must be rejected, not panic later in a query.
+    #[test]
+    fn decode_rejects_impossible_symbols() {
+        let syms = symbols("rs", "fn a() {}\nfn b() {\n    a();\n}\n");
+        let corruptions: [fn(&mut FileEntry); 4] = [
+            |f| f.syms[0].line = 0,
+            |f| (f.syms[0].start_line, f.syms[0].end_line) = (9, 2),
+            |f| f.syms[0].start_line = 0,
+            // Swap two names so the table is no longer sorted.
+            |f| {
+                let (a, b) = (f.string(0).to_string(), f.string(1).to_string());
+                f.strings = format!("{b}{a}{}", &f.strings[a.len() + b.len()..]);
+                f.offsets[1] = b.len() as u32;
+            },
+        ];
+        let good = Index {
+            fingerprint: 1,
+            files: [(
+                "a.rs".to_string(),
+                Arc::new(FileEntry::new(1, 2, syms.clone())),
+            )]
+            .into(),
+        };
+        codec::decode(&codec::encode(&good)).unwrap();
+        for (i, corrupt) in corruptions.into_iter().enumerate() {
+            let mut f = FileEntry::new(1, 2, syms.clone());
+            corrupt(&mut f);
+            let idx = Index {
+                fingerprint: 1,
+                files: [("a.rs".to_string(), Arc::new(f))].into(),
+            };
+            assert!(
+                codec::decode(&codec::encode(&idx)).is_err(),
+                "corruption {i}"
+            );
+        }
+    }
+
+    /// Codex review: a file that can't be read must not be cached as having no symbols.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_files_are_retried() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.go");
+        fs::write(&f, "package a\nfunc A() {}\n").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&f).is_ok() {
+            return; // running as root
+        }
+        let (idx, _) = Index::build(dir.path(), None).unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+        let (idx, _) = Index::build(dir.path(), Some(&idx)).unwrap();
+        assert!(idx.symbols().any(|(_, s)| s.name == "A"));
+    }
+
+    /// An index from before the binary format still marks a (non-git) root.
+    #[test]
+    fn legacy_index_marks_root() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".symdex")).unwrap();
+        fs::create_dir_all(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join(".symdex/index.json"), "{}").unwrap();
+        assert_eq!(
+            discover_root(&dir.path().join("sub")).as_deref(),
+            Some(dir.path())
+        );
     }
 
     #[test]
