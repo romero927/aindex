@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::impact::{Impacted, enclosing_def};
-use crate::index::{self, Index, Role, Sym};
+use crate::index::{self, Index, Role, Sym, is_type_kind};
 use crate::resolve::{Resolver, Targets, split_qualified};
 
 #[derive(Debug, Serialize)]
@@ -164,12 +164,29 @@ pub fn callers_of(idx: &Index, refs: &[Hit]) -> Vec<Callers> {
             continue;
         }
         let target = Resolver::target_of(&def);
+        // A function nested in another function (a JS closure, a Python inner def) can only be
+        // called by its bare name inside that function; bare calls elsewhere are to other
+        // functions with the same name. Qualified references are left to the resolver.
+        let outer = idx.files.get(&r.path).and_then(|f| {
+            f.definitions()
+                .filter(|o| !is_type_kind(o.kind))
+                .filter(|o| o.start_line <= def.start_line && def.end_line <= o.end_line)
+                .filter(|o| (o.line, o.col) != (def.line, def.col))
+                .max_by_key(|o| o.end_line - o.start_line)
+                .map(|o| (o.start_line, o.end_line))
+        });
         let refs = idx
             .named(def.name)
             .filter(|(_, s)| s.role == Role::Ref)
             .filter(|(p, s)| resolver.may_target(p, s, target))
             // Not recursion or other mentions inside the definition itself.
             .filter(|(p, s)| !(*p == r.path && def.start_line <= s.line && s.line <= def.end_line))
+            .filter(|(p, s)| match outer {
+                Some((from, to)) if s.qualifier.is_none() => {
+                    *p == r.path && from <= s.line && s.line <= to
+                }
+                _ => true,
+            })
             .map(|(p, s)| Hit::new(p, &s))
             .collect();
         out.push(Callers {
