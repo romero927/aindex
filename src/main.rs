@@ -4,6 +4,7 @@ mod lang;
 mod mcp;
 mod query;
 mod resolve;
+mod text;
 
 use std::path::PathBuf;
 

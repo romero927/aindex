@@ -3,6 +3,7 @@
 //! Every tool call refreshes the index incrementally first, so an agent that has just
 //! edited files gets up-to-date answers without calling a separate "reindex" tool.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +20,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::index::Index;
-use crate::{impact, query};
+use crate::{impact, query, text};
 
 /// Every empty-result message contains this, so a note on indexing gaps goes with it.
 const EMPTY_MARK: &str = "none indexed";
@@ -32,6 +33,11 @@ const NO_REFS: &str = "  none indexed (dynamic calls, strings, aliases and unind
 
 /// Cap on lines returned for a single query, to keep responses small for the model.
 const DEFAULT_LIMIT: usize = 200;
+/// Caps for the depth-2 section: definitions shown, and references shown per definition.
+const DEPTH2_DEFS: usize = 20;
+const DEPTH2_REFS: usize = 10;
+/// Lines of the text check shown in full before summarising by file.
+const TEXT_SHOWN: usize = 12;
 
 /// Claude Code defers MCP tools behind a tool search by default, which costs the agent a
 /// whole extra turn before its first lookup. These few small tools are worth always loading.
@@ -48,6 +54,18 @@ pub struct NameArgs {
     name: String,
     /// Maximum number of results (default 200).
     limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SymbolArgs {
+    /// Exact symbol name, e.g. `ParseConfig` or `new`. Qualify with the type to narrow
+    /// methods: `Index.build` (or `Index::build`).
+    name: String,
+    /// Maximum number of results per list (default 200).
+    limit: Option<usize>,
+    /// 2 also lists who references each function that references the symbol (callers of
+    /// callers). Default 1.
+    depth: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -230,10 +248,153 @@ fn limited(
     out
 }
 
+/// The depth-2 section of find_symbol. Lines are kept short (no source excerpt): this
+/// section is for following the call chain, and can cover many functions.
+fn format_callers(idx: &Index, callers: Vec<query::Callers>) -> String {
+    let mut out = format!(
+        "callers of the definitions above that reference it ({}):\n",
+        callers.len()
+    );
+    if callers.is_empty() {
+        out.push_str("  none (every reference is at top level)\n");
+    }
+    let total = callers.len();
+    for c in callers.into_iter().take(DEPTH2_DEFS) {
+        let name = query::qualified(c.def.container.as_deref(), &c.def.name);
+        out.push_str(&format!(
+            "  {name} ({} {}:{}), {} refs{}\n",
+            c.def.kind,
+            c.def.path,
+            c.def.line,
+            c.refs.len(),
+            if c.refs.is_empty() { "" } else { ":" }
+        ));
+        for h in c.refs.iter().take(DEPTH2_REFS) {
+            let within = impact::enclosing_def(idx, &h.path, h.line)
+                .map_or("<top level>".to_string(), |d| {
+                    query::qualified(d.container, d.name)
+                });
+            out.push_str(&format!("    {}:{}  in {within}\n", h.path, h.line));
+        }
+        if c.refs.len() > DEPTH2_REFS {
+            out.push_str(&format!(
+                "    ... {} more (find_symbol {name})\n",
+                c.refs.len() - DEPTH2_REFS
+            ));
+        }
+    }
+    if total > DEPTH2_DEFS {
+        out.push_str(&format!(
+            "  ... {} more definitions (query them by name)\n",
+            total - DEPTH2_DEFS
+        ));
+    }
+    out
+}
+
+/// Lines that only import or re-export a name. They are not references, but they are most
+/// of what a text search finds for a widely used name.
+fn is_import(code: &str) -> bool {
+    const STARTS: &[&str] = &[
+        "import ",
+        "import{",
+        "import(",
+        "from ",
+        "use ",
+        "pub use ",
+        "pub(crate) use ",
+        "#include",
+        "using ",
+        "export {",
+        "export *",
+        "export type {",
+        "} from ",
+    ];
+    STARTS.iter().any(|p| code.starts_with(p)) || code.contains("require(")
+}
+
+/// "a.js (5), b.json (3), ..." for the files the given lines are in, most lines first.
+fn by_file(lines: &[&text::Line]) -> String {
+    let mut files: Vec<(&str, usize)> = Vec::new();
+    for l in lines {
+        match files.last_mut() {
+            Some((p, n)) if *p == l.path => *n += 1,
+            _ => files.push((&l.path, 1)),
+        }
+    }
+    files.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let mut s = files
+        .iter()
+        .take(8)
+        .map(|(p, n)| format!("{p} ({n})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if files.len() > 8 {
+        s.push_str(&format!(", +{} more files", files.len() - 8));
+    }
+    s
+}
+
+/// The text check at the end of find_symbol: lines mentioning the word that the symbol
+/// results above did not already list.
+fn format_text_check(word: &str, scan: &text::Scan, covered: &HashSet<(String, usize)>) -> String {
+    let (imports, other): (Vec<&text::Line>, Vec<&text::Line>) = scan
+        .lines
+        .iter()
+        .filter(|l| !covered.contains(&(l.path.clone(), l.line)))
+        .partition(|l| is_import(&l.code));
+    if scan.complete && imports.is_empty() && other.is_empty() {
+        return format!(
+            "text check: no other line in the repository contains the word `{word}` \
+             (whole-word search of every file git does not ignore), so nothing is missing above\n"
+        );
+    }
+    let mut out = if scan.complete {
+        format!(
+            "text check (whole-word search of every file git does not ignore): {} other \
+             lines contain `{word}`",
+            imports.len() + other.len()
+        )
+    } else {
+        format!(
+            "text check: stopped early (large repository) after {} other lines containing \
+             `{word}`; grep to see them all",
+            imports.len() + other.len()
+        )
+    };
+    if !imports.is_empty() {
+        out.push_str(&format!(
+            "; {} are imports/exports (in {})",
+            imports.len(),
+            by_file(&imports)
+        ));
+    }
+    if other.is_empty() {
+        out.push_str("; nothing else\n");
+        return out;
+    }
+    out.push_str(&format!(
+        "; {} others (strings, comments, other files, or uses aindex could not tie to a \
+         definition):\n",
+        other.len()
+    ));
+    for l in other.iter().take(TEXT_SHOWN) {
+        out.push_str(&format!("{}:{}  | {}\n", l.path, l.line, l.code));
+    }
+    if other.len() > TEXT_SHOWN {
+        out.push_str(&format!(
+            "... {} more in {}\n",
+            other.len() - TEXT_SHOWN,
+            by_file(&other[TEXT_SHOWN..])
+        ));
+    }
+    out
+}
+
 #[tool_router]
 impl Aindex {
     #[tool(
-        description = "Look up a symbol in one call: its definitions, then every reference, each with the enclosing function and the source line. Start here to answer \"where is X and what uses it\"; it usually makes reading the files unnecessary. Pass `Type.name` to narrow a common method name to one type. Name-based, so for exhaustive answers (renames, dead code) confirm with grep.",
+        description = "Look up a symbol in one call: its definitions, then every reference, each with the enclosing function and the source line. Start here to answer \"where is X and what uses it\"; it usually makes reading the files unnecessary. Pass `Type.name` to narrow a common method name to one type, and depth=2 to also see who calls each function that uses it. Ends with a text check: a whole-word search of every file, like `grep -rw`, listing any other lines that mention the name (strings, comments, config, calls it could not resolve). That check is the grep confirmation, so you do not need to grep the same name again.",
         annotations(
             title = "Find symbol",
             read_only_hint = true,
@@ -244,18 +405,31 @@ impl Aindex {
     )]
     async fn find_symbol(
         &self,
-        Parameters(args): Parameters<NameArgs>,
+        Parameters(args): Parameters<SymbolArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.with_index(move |root, idx| {
             let defs = query::defs(idx, &args.name);
             let refs = query::refs(idx, &args.name);
-            Ok(format!(
+            let covered: HashSet<(String, usize)> = defs
+                .iter()
+                .chain(&refs)
+                .map(|h| (h.path.clone(), h.line))
+                .collect();
+            let callers = (args.depth.unwrap_or(1) >= 2).then(|| query::callers_of(idx, &refs));
+            let word = crate::resolve::split_qualified(&args.name).1;
+            let scan = text::search(root, word);
+            let mut out = format!(
                 "definitions ({}):\n{}references ({}):\n{}",
                 defs.len(),
                 limited(idx, root, defs, args.limit, NO_DEFS),
                 refs.len(),
                 limited(idx, root, refs, args.limit, NO_REFS)
-            ))
+            );
+            if let Some(callers) = callers {
+                out.push_str(&format_callers(idx, callers));
+            }
+            out.push_str(&format_text_check(word, &scan, &covered));
+            Ok(out)
         })
         .await
     }
@@ -366,7 +540,11 @@ impl ServerHandler for Aindex {
                  through import aliases and re-exports. When a result is empty, looks \
                  incomplete, or must be exhaustive (renames, deletions, security fixes), \
                  confirm with grep/Read or an LSP. Never conclude something is unused from \
-                 aindex alone.",
+                 aindex alone.\n\n\
+                 find_symbol ends with a text check: a whole-word search of every file git \
+                 does not ignore, the same as `grep -rw NAME`. It counts as that grep: when it \
+                 says no other line contains the name, the results are complete; otherwise it \
+                 lists the other lines. Grep yourself only for other patterns or names.",
                 self.root.display(),
                 crate::lang::all()
                     .iter()

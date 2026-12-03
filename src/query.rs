@@ -1,6 +1,6 @@
 //! Queries shared by the CLI and the MCP server, plus their text formatting.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -138,6 +138,46 @@ pub fn refs(idx: &Index, name: &str) -> Vec<Hit> {
         .filter(|(p, s)| targets.is_empty() || resolver.may_target_any(p, s, &targets))
         .map(|(p, s)| Hit::new(p, &s))
         .collect()
+}
+
+/// A definition that some reference sits in, with the references to that definition.
+pub struct Callers {
+    pub def: Hit,
+    pub refs: Vec<Hit>,
+}
+
+/// One more hop up the call graph: for each named definition that one of `refs` sits in
+/// (the innermost function, method or type around it), the references to that definition.
+pub fn callers_of(idx: &Index, refs: &[Hit]) -> Vec<Callers> {
+    let resolver = Resolver::new(idx);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for r in refs {
+        let Some(def) = idx.files.get(&r.path).and_then(|f| {
+            f.definitions()
+                .filter(|s| s.start_line <= r.line && r.line <= s.end_line)
+                .min_by_key(|s| s.end_line - s.start_line)
+        }) else {
+            continue;
+        };
+        if !seen.insert((r.path.clone(), def.line, def.col)) {
+            continue;
+        }
+        let target = Resolver::target_of(&def);
+        let refs = idx
+            .named(def.name)
+            .filter(|(_, s)| s.role == Role::Ref)
+            .filter(|(p, s)| resolver.may_target(p, s, target))
+            // Not recursion or other mentions inside the definition itself.
+            .filter(|(p, s)| !(*p == r.path && def.start_line <= s.line && s.line <= def.end_line))
+            .map(|(p, s)| Hit::new(p, &s))
+            .collect();
+        out.push(Callers {
+            def: Hit::new(&r.path, &def),
+            refs,
+        });
+    }
+    out
 }
 
 /// Definitions in `file`, which may be absolute or relative to the current directory.

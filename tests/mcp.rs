@@ -128,7 +128,9 @@ fn tools_answer_queries() {
     assert_eq!(
         text,
         "definitions (1):\nlib.go:3:6  function  Parse  | func Parse() int { return 1 }\n\
-         references (1):\nlib.go:5:25  call  Parse  in Use  | func Use() int { return Parse() }\n"
+         references (1):\nlib.go:5:25  call  Parse  in Use  | func Use() int { return Parse() }\n\
+         text check: no other line in the repository contains the word `Parse` (whole-word \
+         search of every file git does not ignore), so nothing is missing above\n"
     );
 
     let (text, _) = s.call("find_references", json!({ "name": "Parse" }));
@@ -193,6 +195,37 @@ fn notes_indexing_gaps() {
     let (text, _) = s.call("find_symbol", json!({ "name": "A" }));
     assert!(
         text.contains("none indexed") && text.contains("big.js"),
+        "{text}"
+    );
+}
+
+/// depth=2 lists callers of the callers; the text check lists lines the symbols missed.
+#[test]
+fn depth_two_and_text_check() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join(".git")).unwrap();
+    fs::write(
+        dir.path().join("a.js"),
+        "function frame() {}\n\
+         function tick() {\n  frame();\n}\n\
+         function start() {\n  tick();\n}\n\
+         start();\n\
+         const msg = 'frame';\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("notes.md"), "frame is called by tick\n").unwrap();
+    fs::write(dir.path().join("b.js"), "import { frame } from './a.js';\n").unwrap();
+    let mut s = Server::start(dir.path());
+    let (text, _) = s.call("find_symbol", json!({ "name": "frame", "depth": 2 }));
+    assert!(
+        text.contains("callers of the definitions above that reference it (1):\n  tick (function a.js:2), 1 refs:\n    a.js:6  in start"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "3 other lines contain `frame`; 1 are imports/exports (in b.js (1)); 2 others"
+        ) && text.contains("a.js:9  | const msg = 'frame';")
+            && text.contains("notes.md:1  | frame is called by tick"),
         "{text}"
     );
 }
