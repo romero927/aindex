@@ -21,6 +21,9 @@ const INDEX_FILE: &str = "index.json";
 pub enum Role {
     Def,
     Ref,
+    /// An anonymous function passed to a call (`onMount(() => {...})`). Only used to say
+    /// which code a reference sits in; never returned as a definition.
+    Scope,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +59,9 @@ pub struct FileEntry {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Index {
     pub version: u32,
+    /// `lang::fingerprint()` of the build that wrote this index.
+    #[serde(default)]
+    pub fingerprint: u64,
     /// Keys are paths relative to the repo root, with `/` separators.
     pub files: BTreeMap<String, FileEntry>,
 }
@@ -81,6 +87,10 @@ impl Index {
         anyhow::ensure!(
             idx.version == INDEX_VERSION,
             "index format changed; re-run `symdex index`"
+        );
+        anyhow::ensure!(
+            idx.fingerprint == lang::fingerprint(),
+            "index was built by a different symdex version; re-run `symdex index`"
         );
         Ok(idx)
     }
@@ -168,6 +178,7 @@ impl Index {
         Ok((
             Index {
                 version: INDEX_VERSION,
+                fingerprint: lang::fingerprint(),
                 files,
             },
             stats,
@@ -262,7 +273,62 @@ pub(crate) fn extract(ctx: &mut TagsContext, lang: &Lang, src: &[u8]) -> Vec<Sym
             s.qualifier = None;
         }
     }
+    syms.extend(scopes(lang, src));
     syms
+}
+
+/// Multi-line anonymous functions passed to calls, named after the call: `onMount callback`.
+fn scopes(lang: &Lang, src: &[u8]) -> Vec<Symbol> {
+    use tree_sitter::{Parser, QueryCursor, StreamingIterator};
+    let Some(query) = lang.scope_query() else {
+        return Vec::new();
+    };
+    thread_local! {
+        static PARSER: std::cell::RefCell<Parser> = std::cell::RefCell::new(Parser::new());
+    }
+    let Some(tree) = PARSER.with_borrow_mut(|p| {
+        p.set_language(lang.language()).ok()?;
+        p.parse(src, None)
+    }) else {
+        return Vec::new();
+    };
+    let (Some(callee_ix), Some(scope_ix)) = (
+        query.capture_index_for_name("callee"),
+        query.capture_index_for_name("scope"),
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(query, tree.root_node(), src);
+    while let Some(m) = matches.next() {
+        let node = |ix| m.captures().iter().find(|c| c.index == ix).map(|c| c.node);
+        let (Some(callee), Some(scope)) = (node(callee_ix), node(scope_ix)) else {
+            continue;
+        };
+        let (start, end) = (scope.start_position(), scope.end_position());
+        if start.row == end.row {
+            continue;
+        }
+        let mut name: String = String::from_utf8_lossy(&src[callee.byte_range()])
+            .split_whitespace()
+            .collect();
+        if name.chars().count() > 40 {
+            name = format!("{}…", name.chars().take(40).collect::<String>());
+        }
+        out.push(Symbol {
+            name: format!("{name} callback"),
+            kind: "callback".to_string(),
+            role: Role::Scope,
+            line: start.row + 1,
+            col: start.column + 1,
+            start_line: start.row + 1,
+            end_line: end.row + 1,
+            container: None,
+            qualifier: None,
+        });
+    }
+    out
 }
 
 pub fn is_type_kind(kind: &str) -> bool {
@@ -499,10 +565,36 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_callbacks_are_scopes() {
+        let syms = symbols(
+            "js",
+            "onMount(() => {\n  start();\n});\napp.get('/', function (req) {\n  go();\n});\nxs.map((x) => x);\n",
+        );
+        let scopes: Vec<_> = syms
+            .iter()
+            .filter(|s| s.role == Role::Scope)
+            .map(|s| (s.name.as_str(), s.start_line, s.end_line))
+            .collect();
+        assert_eq!(
+            scopes,
+            [("onMount callback", 1, 3), ("app.get callback", 4, 6)]
+        );
+        let go = symbols(
+            "go",
+            "package a\n\nfunc T(t *testing.T) {\n\tt.Run(\"x\", func(t *testing.T) {\n\t\thelper()\n\t})\n}\n",
+        );
+        assert!(
+            go.iter()
+                .any(|s| s.role == Role::Scope && s.name == "t.Run callback")
+        );
+    }
+
+    #[test]
     fn svelte_script_blocks() {
         let lang = lang::for_path(Path::new("App.svelte")).unwrap();
         let src = "<script lang=\"ts\">\n  function helper(a: number) {\n    return a;\n  }\n  helper(1);\n</script>\n\n<button on:click={() => helper(2)}>x</button>\n";
         let syms = extract_file(&mut TagsContext::new(), lang, src.as_bytes());
+        assert!(!syms.iter().any(|s| s.role == Role::Scope)); // the handler is on one line
         let def = find(&syms, "helper", Role::Def);
         assert_eq!((def.line, def.start_line, def.end_line), (2, 2, 4));
         assert_eq!(find(&syms, "helper", Role::Ref).line, 5);
@@ -527,5 +619,11 @@ mod tests {
             Index::build(dir.path(), Some(Index::load(dir.path()).unwrap())).unwrap();
         assert_eq!(stats.reparsed, 1);
         assert!(idx.symbols().any(|(p, s)| p == "b.rs" && s.name == "c"));
+
+        // An index written by a build with different extraction rules is rebuilt from scratch.
+        let mut idx = Index::load(dir.path()).unwrap();
+        idx.fingerprint ^= 1;
+        idx.save(dir.path()).unwrap();
+        assert!(Index::load(dir.path()).is_err());
     }
 }

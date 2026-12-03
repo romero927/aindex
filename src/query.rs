@@ -1,12 +1,13 @@
 //! Queries shared by the CLI and the MCP server, plus their text formatting.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use crate::impact::Impacted;
+use crate::impact::{Impacted, enclosing_def};
 use crate::index::{self, Index, Role, Symbol};
 use crate::resolve::{Resolver, split_qualified};
 
@@ -20,6 +21,14 @@ pub struct Hit {
     /// For definitions: the enclosing class/type/impl, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container: Option<String>,
+    /// For references: the definition the reference sits in, e.g. `Server.handle`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub within: Option<String>,
+    /// The trimmed source line, so a reader rarely needs to open the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip)]
+    role: Option<Role>,
 }
 
 impl Hit {
@@ -31,7 +40,50 @@ impl Hit {
             kind: s.kind.clone(),
             name: s.name.clone(),
             container: s.container.clone(),
+            within: None,
+            code: None,
+            role: Some(s.role),
         }
+    }
+}
+
+/// Longest source excerpt shown per hit.
+const MAX_CODE: usize = 160;
+
+/// Fill in `code` (the source line) for every hit and `within` for references.
+pub fn annotate(idx: &Index, root: &Path, hits: &mut [Hit]) {
+    let mut files: HashMap<String, Option<String>> = HashMap::new();
+    for h in hits {
+        let src = files
+            .entry(h.path.clone())
+            .or_insert_with(|| std::fs::read_to_string(root.join(&h.path)).ok());
+        if let Some(line) = src.as_deref().and_then(|s| s.lines().nth(h.line - 1)) {
+            let line = line.trim();
+            h.code = Some(if line.len() > MAX_CODE {
+                let cut = (0..=MAX_CODE)
+                    .rev()
+                    .find(|i| line.is_char_boundary(*i))
+                    .unwrap_or(0);
+                format!("{}…", &line[..cut])
+            } else {
+                line.to_string()
+            });
+        }
+        let enclosing = match h.role {
+            Some(Role::Ref) => enclosing_def(idx, &h.path, h.line),
+            // For a definition, the code it is nested in (other than itself or its class).
+            Some(Role::Def) => idx.files.get(&h.path).and_then(|f| {
+                f.symbols
+                    .iter()
+                    .filter(|s| matches!(s.role, Role::Def | Role::Scope))
+                    .filter(|s| s.start_line <= h.line && h.line <= s.end_line)
+                    .filter(|s| (s.line, s.col) != (h.line, h.col))
+                    .filter(|s| Some(&s.name) != h.container.as_ref())
+                    .min_by_key(|s| s.end_line - s.start_line)
+            }),
+            _ => None,
+        };
+        h.within = enclosing.map(|d| qualified(d.container.as_deref(), &d.name));
     }
 }
 
@@ -111,7 +163,7 @@ pub fn outline(idx: &Index, root: &Path, file: &Path) -> Result<Vec<Hit>> {
 pub fn format_hits(hits: &[Hit]) -> String {
     let mut out = String::new();
     for h in hits {
-        let _ = writeln!(
+        let _ = write!(
             out,
             "{}:{}:{}  {}  {}",
             h.path,
@@ -120,6 +172,13 @@ pub fn format_hits(hits: &[Hit]) -> String {
             h.kind,
             qualified(h.container.as_deref(), &h.name)
         );
+        if let Some(w) = &h.within {
+            let _ = write!(out, "  in {w}");
+        }
+        if let Some(c) = &h.code {
+            let _ = write!(out, "  | {c}");
+        }
+        out.push('\n');
     }
     out
 }

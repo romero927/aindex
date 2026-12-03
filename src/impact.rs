@@ -81,7 +81,8 @@ pub fn enclosing_def<'a>(idx: &'a Index, path: &str, line: usize) -> Option<&'a 
         .get(path)?
         .symbols
         .iter()
-        .filter(|s| s.role == Role::Def && s.start_line <= line && line <= s.end_line)
+        .filter(|s| matches!(s.role, Role::Def | Role::Scope))
+        .filter(|s| s.start_line <= line && line <= s.end_line)
         .min_by_key(|s| s.end_line - s.start_line)
 }
 

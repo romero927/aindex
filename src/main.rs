@@ -111,15 +111,21 @@ fn main() -> Result<()> {
         }
         Cmd::Def { name } => {
             let idx = query::fresh_index(&root)?;
-            print_hits(cli.json, &query::defs(&idx, &name))?;
+            let mut hits = query::defs(&idx, &name);
+            query::annotate(&idx, &root, &mut hits);
+            print_hits(cli.json, &hits)?;
         }
         Cmd::Refs { name } => {
             let idx = query::fresh_index(&root)?;
-            print_hits(cli.json, &query::refs(&idx, &name))?;
+            let mut hits = query::refs(&idx, &name);
+            query::annotate(&idx, &root, &mut hits);
+            print_hits(cli.json, &hits)?;
         }
         Cmd::Outline { file } => {
             let idx = query::fresh_index(&root)?;
-            print_hits(cli.json, &query::outline(&idx, &root, &file)?)?;
+            let mut hits = query::outline(&idx, &root, &file)?;
+            query::annotate(&idx, &root, &mut hits);
+            print_hits(cli.json, &hits)?;
         }
         Cmd::Impact { rev } => {
             let idx = query::fresh_index(&root)?;

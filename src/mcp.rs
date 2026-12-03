@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{
+    CallToolResult, ContentBlock, Implementation, JsonObject, MetaObject, ServerCapabilities,
+    ServerConfig,
+};
 use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -19,6 +22,14 @@ use crate::{impact, query};
 
 /// Cap on lines returned for a single query, to keep responses small for the model.
 const DEFAULT_LIMIT: usize = 200;
+
+/// Claude Code defers MCP tools behind a tool search by default, which costs the agent a
+/// whole extra turn before its first lookup. These few small tools are worth always loading.
+fn always_load() -> MetaObject {
+    let mut m = JsonObject::new();
+    m.insert("anthropic/alwaysLoad".into(), true.into());
+    MetaObject(m)
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct NameArgs {
@@ -92,7 +103,7 @@ impl Symdex {
     }
 }
 
-fn limited(hits: Vec<query::Hit>, limit: Option<usize>, empty: &str) -> String {
+fn limited(hits: &[query::Hit], limit: Option<usize>, empty: &str) -> String {
     if hits.is_empty() {
         return format!("{empty}\n");
     }
@@ -111,6 +122,36 @@ fn limited(hits: Vec<query::Hit>, limit: Option<usize>, empty: &str) -> String {
 #[tool_router]
 impl Symdex {
     #[tool(
+        description = "Look up a symbol in one call: its definitions, then every reference, each with the enclosing function and the source line. Start here to answer \"where is X and what uses it\"; it usually makes reading the files unnecessary. Pass `Type.name` to narrow a common method name to one type.",
+        annotations(
+            title = "Find symbol",
+            read_only_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
+        meta = always_load()
+    )]
+    async fn find_symbol(
+        &self,
+        Parameters(args): Parameters<NameArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.with_index(move |root, idx| {
+            let mut defs = query::defs(idx, &args.name);
+            let mut refs = query::refs(idx, &args.name);
+            query::annotate(idx, root, &mut defs);
+            query::annotate(idx, root, &mut refs);
+            Ok(format!(
+                "definitions ({}):\n{}references ({}):\n{}",
+                defs.len(),
+                limited(&defs, args.limit, "  none in this repository"),
+                refs.len(),
+                limited(&refs, args.limit, "  none")
+            ))
+        })
+        .await
+    }
+
+    #[tool(
         description = "Find where a symbol (function, method, type, etc.) is defined. Returns `path:line:col  kind  Type.name` lines. Exact name match; pass `Type.name` to pick one type's member.",
         annotations(
             title = "Find definition",
@@ -123,12 +164,10 @@ impl Symdex {
         &self,
         Parameters(args): Parameters<NameArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.with_index(move |_, idx| {
-            Ok(limited(
-                query::defs(idx, &args.name),
-                args.limit,
-                "no definitions found",
-            ))
+        self.with_index(move |root, idx| {
+            let mut hits = query::defs(idx, &args.name);
+            query::annotate(idx, root, &mut hits);
+            Ok(limited(&hits, args.limit, "no definitions found"))
         })
         .await
     }
@@ -146,33 +185,33 @@ impl Symdex {
         &self,
         Parameters(args): Parameters<NameArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.with_index(move |_, idx| {
-            Ok(limited(
-                query::refs(idx, &args.name),
-                args.limit,
-                "no references found",
-            ))
+        self.with_index(move |root, idx| {
+            let mut hits = query::refs(idx, &args.name);
+            query::annotate(idx, root, &mut hits);
+            Ok(limited(&hits, args.limit, "no references found"))
         })
         .await
     }
 
     #[tool(
-        description = "List the definitions in one file, in order, with line numbers.",
+        description = "List the definitions in one file, in order, with line numbers, what each is nested in, and its first source line. Cheaper than reading the file to see its structure.",
         annotations(
             title = "File outline",
             read_only_hint = true,
             idempotent_hint = true,
             open_world_hint = false
-        )
+        ),
+        meta = always_load()
     )]
     async fn file_outline(
         &self,
         Parameters(args): Parameters<FileArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.with_index(move |root, idx| {
-            let hits = query::outline(idx, root, Path::new(&args.path))?;
+            let mut hits = query::outline(idx, root, Path::new(&args.path))?;
+            query::annotate(idx, root, &mut hits);
             Ok(limited(
-                hits,
+                &hits,
                 Some(usize::MAX),
                 "no definitions in this file",
             ))
@@ -187,7 +226,8 @@ impl Symdex {
             read_only_hint = true,
             idempotent_hint = true,
             open_world_hint = false
-        )
+        ),
+        meta = always_load()
     )]
     async fn diff_impact(
         &self,
@@ -208,7 +248,7 @@ impl ServerHandler for Symdex {
         let instructions = if self.enabled {
             format!(
                 "Symbol index for the repository at {}. Prefer these tools over grep to find \
-                 where something is defined or used, and run diff_impact after editing to see \
+                 where something is defined or used (find_symbol answers both in one call), and run diff_impact after editing to see \
                  which callers your change may affect. Names may be qualified (`Type.method`) \
                  to narrow references to one type's member. Supported languages: {}.",
                 self.root.display(),

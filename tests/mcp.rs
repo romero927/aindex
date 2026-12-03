@@ -102,6 +102,9 @@ fn tools_answer_queries() {
     for t in tools["tools"].as_array().unwrap() {
         // Clients such as Codex only auto-approve tools that declare themselves read-only.
         assert_eq!(t["annotations"]["readOnlyHint"], true, "{t}");
+        let always =
+            ["find_symbol", "file_outline", "diff_impact"].contains(&t["name"].as_str().unwrap());
+        assert_eq!(t["_meta"]["anthropic/alwaysLoad"] == true, always, "{t}");
     }
     assert_eq!(
         names,
@@ -109,13 +112,24 @@ fn tools_answer_queries() {
             "diff_impact",
             "file_outline",
             "find_definition",
-            "find_references"
+            "find_references",
+            "find_symbol"
         ]
     );
 
     let (text, err) = s.call("find_definition", json!({ "name": "Parse" }));
     assert!(!err);
-    assert_eq!(text.trim(), "lib.go:3:6  function  Parse");
+    assert_eq!(
+        text.trim(),
+        "lib.go:3:6  function  Parse  | func Parse() int { return 1 }"
+    );
+
+    let (text, _) = s.call("find_symbol", json!({ "name": "Parse" }));
+    assert_eq!(
+        text,
+        "definitions (1):\nlib.go:3:6  function  Parse  | func Parse() int { return 1 }\n\
+         references (1):\nlib.go:5:25  call  Parse  in Use  | func Use() int { return Parse() }\n"
+    );
 
     let (text, _) = s.call("find_references", json!({ "name": "Parse" }));
     assert!(text.contains("lib.go:5:"), "{text}");

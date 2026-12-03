@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-use tree_sitter::Language;
+use tree_sitter::{Language, Query};
 use tree_sitter_tags::TagsConfiguration;
 
 pub struct Lang {
@@ -20,6 +20,10 @@ pub struct Lang {
     /// Compiled on first use: query compilation dominates startup, so a repo only pays for
     /// the languages it actually contains.
     config: OnceLock<TagsConfiguration>,
+    /// Optional query with `@callee` and `@scope` captures for anonymous functions passed to
+    /// calls, so references inside `onMount(() => { ... })` can say where they are.
+    scopes: Option<&'static str>,
+    scope_query: OnceLock<Query>,
 }
 
 impl Lang {
@@ -28,6 +32,25 @@ impl Lang {
             TagsConfiguration::new(self.language.clone(), &self.query, "")
                 .unwrap_or_else(|e| panic!("invalid tags query for {}: {e}", self.name))
         })
+    }
+
+    pub fn language(&self) -> &Language {
+        &self.language
+    }
+
+    pub fn scope_query(&self) -> Option<&Query> {
+        let src = self.scopes?;
+        Some(self.scope_query.get_or_init(|| {
+            Query::new(&self.language, src)
+                .unwrap_or_else(|e| panic!("invalid scope query for {}: {e}", self.name))
+        }))
+    }
+
+    fn with_scopes(self, scopes: &'static str) -> Self {
+        Lang {
+            scopes: Some(scopes),
+            ..self
+        }
     }
 }
 
@@ -44,14 +67,19 @@ fn lang(
         language,
         query: queries.join("\n"),
         config: OnceLock::new(),
+        scopes: None,
+        scope_query: OnceLock::new(),
     }
 }
 
 fn build() -> Vec<Lang> {
     // TypeScript's tags.scm only covers TS-specific syntax; it is meant to sit on top of JS's.
+    let js_extra = include_str!("../queries/js-extra.scm");
+    let js_scopes = include_str!("../queries/scopes/js.scm");
     let ts = [
         tree_sitter_javascript::TAGS_QUERY,
         tree_sitter_typescript::TAGS_QUERY,
+        js_extra,
     ];
     // Upstream C# tags.scm ends with a pattern using an invalid `@module` capture; drop it.
     let csharp: String = tree_sitter_c_sharp::TAGS_QUERY
@@ -64,8 +92,12 @@ fn build() -> Vec<Lang> {
             "go",
             &["go"],
             tree_sitter_go::LANGUAGE.into(),
-            &[tree_sitter_go::TAGS_QUERY],
-        ),
+            &[
+                tree_sitter_go::TAGS_QUERY,
+                include_str!("../queries/go-extra.scm"),
+            ],
+        )
+        .with_scopes(include_str!("../queries/scopes/go.scm")),
         lang(
             "rust",
             &["rs"],
@@ -74,30 +106,37 @@ fn build() -> Vec<Lang> {
                 tree_sitter_rust::TAGS_QUERY,
                 include_str!("../queries/rust-extra.scm"),
             ],
-        ),
+        )
+        .with_scopes(include_str!("../queries/scopes/rust.scm")),
         lang(
             "javascript",
             &["js", "jsx", "mjs", "cjs"],
             tree_sitter_javascript::LANGUAGE.into(),
-            &[tree_sitter_javascript::TAGS_QUERY],
-        ),
+            &[tree_sitter_javascript::TAGS_QUERY, js_extra],
+        )
+        .with_scopes(js_scopes),
         lang(
             "typescript",
             &["ts", "mts", "cts"],
             tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             &ts,
-        ),
+        )
+        .with_scopes(js_scopes),
         lang(
             "tsx",
             &["tsx"],
             tree_sitter_typescript::LANGUAGE_TSX.into(),
             &ts,
-        ),
+        )
+        .with_scopes(js_scopes),
         lang(
             "python",
             &["py", "pyi"],
             tree_sitter_python::LANGUAGE.into(),
-            &[tree_sitter_python::TAGS_QUERY],
+            &[
+                tree_sitter_python::TAGS_QUERY,
+                include_str!("../queries/python-extra.scm"),
+            ],
         ),
         lang(
             "c",
@@ -159,6 +198,18 @@ pub fn all() -> &'static [Lang] {
     LANGS.get_or_init(build)
 }
 
+/// Changes whenever extraction could produce different symbols, so stale indexes are
+/// rebuilt instead of silently missing new kinds of references.
+pub fn fingerprint() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    env!("CARGO_PKG_VERSION").hash(&mut h);
+    for l in all() {
+        (l.name, l.extensions, l.embedded, &l.query, l.scopes).hash(&mut h);
+    }
+    h.finish()
+}
+
 pub fn for_path(path: &Path) -> Option<&'static Lang> {
     let ext = path.extension()?.to_str()?;
     all().iter().find(|l| l.extensions.contains(&ext))
@@ -178,6 +229,7 @@ mod tests {
         assert_eq!(super::all().len(), 12);
         for lang in super::all() {
             lang.config();
+            lang.scope_query();
         }
     }
 

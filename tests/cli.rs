@@ -54,11 +54,12 @@ fn def_and_refs() {
     symdex(p, &["index"]);
     assert_eq!(
         symdex(p, &["def", "Parse"]).trim(),
-        "lib.go:3:6  function  Parse"
+        "lib.go:3:6  function  Parse  | func Parse(s string) int {"
     );
     let refs = symdex(p, &["refs", "Parse"]);
     assert!(
-        refs.contains("lib.go:8:") && refs.contains("other.go:4:"),
+        refs.contains("lib.go:8:9  call  Parse  in Use  | return Parse(\"x\")")
+            && refs.contains("other.go:4:"),
         "{refs}"
     );
 }
@@ -148,4 +149,18 @@ fn queries_refuse_outside_a_repository_until_indexed() {
 
     symdex(p, &["index"]); // explicit opt-in
     assert!(symdex(p, &["def", "A"]).contains("a.go:2:6"));
+}
+
+#[test]
+fn functions_passed_as_values_are_references() {
+    let dir = git_repo();
+    let p = dir.path();
+    fs::write(
+        p.join("app.js"),
+        "function resize() {}\nresize();\nwindow.addEventListener('resize', resize);\n",
+    )
+    .unwrap();
+    let refs = symdex(p, &["refs", "resize"]);
+    assert!(refs.contains("app.js:2:1  call"), "{refs}");
+    assert!(refs.contains("app.js:3:35  value"), "{refs}");
 }
