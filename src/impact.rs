@@ -7,7 +7,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::index::{Index, Role, Symbol};
+use crate::index::{Index, Role, Sym};
 use crate::query::qualified;
 use crate::resolve::Resolver;
 
@@ -76,12 +76,10 @@ fn parse_diff(diff: &str) -> BTreeMap<String, BTreeSet<usize>> {
 }
 
 /// The innermost definition in `path` whose span contains `line`.
-pub fn enclosing_def<'a>(idx: &'a Index, path: &str, line: usize) -> Option<&'a Symbol> {
+pub fn enclosing_def<'a>(idx: &'a Index, path: &str, line: usize) -> Option<Sym<'a>> {
     idx.files
         .get(path)?
-        .symbols
-        .iter()
-        .filter(|s| matches!(s.role, Role::Def | Role::Scope))
+        .scopes()
         .filter(|s| s.start_line <= line && line <= s.end_line)
         .min_by_key(|s| s.end_line - s.start_line)
 }
@@ -93,14 +91,14 @@ pub fn impact(idx: &Index, changed: &BTreeMap<String, BTreeSet<usize>>) -> Vec<I
         let Some(file) = idx.files.get(path) else {
             continue;
         };
-        for def in file.symbols.iter().filter(|s| s.role == Role::Def) {
+        for def in file.symbols().filter(|s| s.role == Role::Def) {
             if !lines.range(def.start_line..=def.end_line).next().is_some() {
                 continue;
             }
-            let target = Resolver::target_of(def);
+            let target = Resolver::target_of(&def);
             let callers = idx
-                .symbols()
-                .filter(|(_, s)| s.role == Role::Ref && s.name == def.name)
+                .named(def.name)
+                .filter(|(_, s)| s.role == Role::Ref)
                 .filter(|(p, s)| resolver.may_target(p, s, target))
                 // Skip references inside the changed definition itself (recursion, self-mentions).
                 .filter(|(p, s)| {
@@ -109,16 +107,15 @@ pub fn impact(idx: &Index, changed: &BTreeMap<String, BTreeSet<usize>>) -> Vec<I
                 .map(|(p, s)| Caller {
                     path: p.to_string(),
                     line: s.line,
-                    within: enclosing_def(idx, p, s.line)
-                        .map(|d| qualified(d.container.as_deref(), &d.name)),
+                    within: enclosing_def(idx, p, s.line).map(|d| qualified(d.container, d.name)),
                     changed: changed.get(p).is_some_and(|l| l.contains(&s.line)),
                 })
                 .collect();
             result.push(Impacted {
                 path: path.clone(),
-                name: def.name.clone(),
-                container: def.container.clone(),
-                kind: def.kind.clone(),
+                name: def.name.to_string(),
+                container: def.container.map(str::to_string),
+                kind: def.kind.to_string(),
                 line: def.line,
                 callers,
             });

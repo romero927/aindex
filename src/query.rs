@@ -8,8 +8,8 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::impact::{Impacted, enclosing_def};
-use crate::index::{self, Index, Role, Symbol};
-use crate::resolve::{Resolver, split_qualified};
+use crate::index::{self, Index, Role, Sym};
+use crate::resolve::{Resolver, Targets, split_qualified};
 
 #[derive(Debug, Serialize)]
 pub struct Hit {
@@ -32,14 +32,14 @@ pub struct Hit {
 }
 
 impl Hit {
-    fn new(path: &str, s: &Symbol) -> Self {
+    fn new(path: &str, s: &Sym) -> Self {
         Hit {
             path: path.to_string(),
             line: s.line,
             col: s.col,
-            kind: s.kind.clone(),
-            name: s.name.clone(),
-            container: s.container.clone(),
+            kind: s.kind.to_string(),
+            name: s.name.to_string(),
+            container: s.container.map(str::to_string),
             within: None,
             code: None,
             role: Some(s.role),
@@ -52,12 +52,22 @@ const MAX_CODE: usize = 160;
 
 /// Fill in `code` (the source line) for every hit and `within` for references.
 pub fn annotate(idx: &Index, root: &Path, hits: &mut [Hit]) {
-    let mut files: HashMap<String, Option<String>> = HashMap::new();
+    // Each file is read once and split into lines once, however many hits it has.
+    let mut files: HashMap<String, Option<(String, Vec<usize>)>> = HashMap::new();
     for h in hits {
-        let src = files
-            .entry(h.path.clone())
-            .or_insert_with(|| std::fs::read_to_string(root.join(&h.path)).ok());
-        if let Some(line) = src.as_deref().and_then(|s| s.lines().nth(h.line - 1)) {
+        let src = files.entry(h.path.clone()).or_insert_with(|| {
+            let text = std::fs::read_to_string(root.join(&h.path)).ok()?;
+            let starts = std::iter::once(0)
+                .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+                .collect();
+            Some((text, starts))
+        });
+        let line = src.as_ref().and_then(|(text, starts)| {
+            let a = *starts.get(h.line - 1)?;
+            let b = starts.get(h.line).map_or(text.len(), |e| e - 1);
+            text.get(a..b)
+        });
+        if let Some(line) = line {
             let line = line.trim();
             h.code = Some(if line.len() > MAX_CODE {
                 let cut = (0..=MAX_CODE)
@@ -73,17 +83,15 @@ pub fn annotate(idx: &Index, root: &Path, hits: &mut [Hit]) {
             Some(Role::Ref) => enclosing_def(idx, &h.path, h.line),
             // For a definition, the code it is nested in (other than itself or its class).
             Some(Role::Def) => idx.files.get(&h.path).and_then(|f| {
-                f.symbols
-                    .iter()
-                    .filter(|s| matches!(s.role, Role::Def | Role::Scope))
+                f.scopes()
                     .filter(|s| s.start_line <= h.line && h.line <= s.end_line)
                     .filter(|s| (s.line, s.col) != (h.line, h.col))
-                    .filter(|s| Some(&s.name) != h.container.as_ref())
+                    .filter(|s| Some(s.name) != h.container.as_deref())
                     .min_by_key(|s| s.end_line - s.start_line)
             }),
             _ => None,
         };
-        h.within = enclosing.map(|d| qualified(d.container.as_deref(), &d.name));
+        h.within = enclosing.map(|d| qualified(d.container, d.name));
     }
 }
 
@@ -91,8 +99,8 @@ pub fn annotate(idx: &Index, root: &Path, hits: &mut [Hit]) {
 pub fn fresh_index(root: &Path) -> Result<Index> {
     let prev = Index::load(root).ok();
     let had_index = prev.is_some();
-    let (idx, stats) = Index::build(root, prev)?;
-    if stats.reparsed > 0 || !had_index {
+    let (idx, stats) = Index::build(root, prev.as_ref())?;
+    if stats.changed() || !had_index {
         idx.save(root)?;
     }
     Ok(idx)
@@ -101,10 +109,10 @@ pub fn fresh_index(root: &Path) -> Result<Index> {
 /// Definitions of `name`, which may be qualified (`Index.build`, `Index::build`).
 pub fn defs(idx: &Index, name: &str) -> Vec<Hit> {
     let (container, name) = split_qualified(name);
-    idx.symbols()
-        .filter(|(_, s)| s.role == Role::Def && s.name == name)
-        .filter(|(_, s)| container.is_none() || s.container.as_deref() == container)
-        .map(|(p, s)| Hit::new(p, s))
+    idx.named(name)
+        .filter(|(_, s)| s.role == Role::Def)
+        .filter(|(_, s)| container.is_none() || s.container == container)
+        .map(|(p, s)| Hit::new(p, &s))
         .collect()
 }
 
@@ -113,27 +121,20 @@ pub fn defs(idx: &Index, name: &str) -> Vec<Hit> {
 /// any of its definitions, dropping ones that clearly point elsewhere (`Other::build()`).
 pub fn refs(idx: &Index, name: &str) -> Vec<Hit> {
     let (container, name) = split_qualified(name);
-    let targets: Vec<Option<&str>> = match container {
-        Some(c) => vec![Some(c)],
-        None => {
-            let mut t: Vec<_> = idx
-                .symbols()
-                .filter(|(_, s)| s.role == Role::Def && s.name == name)
-                .map(|(_, s)| Resolver::target_of(s))
-                .collect();
-            t.sort();
-            t.dedup();
-            t
-        }
-    };
+    let mut targets = Targets::default();
+    match container {
+        Some(c) => targets.add(Some(c)),
+        None => idx
+            .named(name)
+            .filter(|(_, s)| s.role == Role::Def)
+            .for_each(|(_, s)| targets.add(Resolver::target_of(&s))),
+    }
     let resolver = Resolver::new(idx);
-    idx.symbols()
-        .filter(|(_, s)| s.role == Role::Ref && s.name == name)
+    idx.named(name)
+        .filter(|(_, s)| s.role == Role::Ref)
         // No known definition (e.g. a library function): nothing to narrow by.
-        .filter(|(p, s)| {
-            targets.is_empty() || targets.iter().any(|t| resolver.may_target(p, s, *t))
-        })
-        .map(|(p, s)| Hit::new(p, s))
+        .filter(|(p, s)| targets.is_empty() || resolver.may_target_any(p, s, &targets))
+        .map(|(p, s)| Hit::new(p, &s))
         .collect()
 }
 
@@ -151,12 +152,18 @@ pub fn outline(idx: &Index, root: &Path, file: &Path) -> Result<Vec<Hit>> {
             let k = index::rel_key(root, &root.join(file))?;
             idx.files.contains_key(&k).then_some(k)
         })
-        .with_context(|| format!("{} is not indexed", file.display()))?;
+        .with_context(|| {
+            format!(
+                "{} is not indexed (missing, ignored, over {} KiB, or not a supported \
+                 language); read it directly instead",
+                file.display(),
+                index::MAX_FILE_BYTES / 1024
+            )
+        })?;
     Ok(idx.files[&key]
-        .symbols
-        .iter()
+        .symbols()
         .filter(|s| s.role == Role::Def)
-        .map(|s| Hit::new(&key, s))
+        .map(|s| Hit::new(&key, &s))
         .collect())
 }
 

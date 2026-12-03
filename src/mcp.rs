@@ -4,6 +4,7 @@
 //! edited files gets up-to-date answers without calling a separate "reindex" tool.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -19,6 +20,12 @@ use serde::Deserialize;
 
 use crate::index::Index;
 use crate::{impact, query};
+
+/// Empty results say what symdex can't see, so an agent falls back instead of trusting a miss.
+const NO_DEFS: &str = "  none indexed (symdex only sees definitions in supported source files; \
+                       try grep for config, generated or vendored code, or other languages)";
+const NO_REFS: &str = "  none indexed (dynamic calls, strings, aliases and unindexed files are \
+                       not seen; grep before concluding it is unused)";
 
 /// Cap on lines returned for a single query, to keep responses small for the model.
 const DEFAULT_LIMIT: usize = 200;
@@ -57,8 +64,12 @@ pub struct Symdex {
     root: PathBuf,
     /// False when started outside any repository: tools then refuse instead of indexing.
     enabled: bool,
-    /// Serializes index refreshes so concurrent calls don't race writing `.symdex/`.
-    lock: Arc<Mutex<()>>,
+    /// The index, kept in memory between calls and refreshed incrementally; the lock also
+    /// serializes refreshes.
+    index: Arc<Mutex<Option<Arc<Index>>>>,
+    /// Saves run in the background; each carries a generation so an older snapshot never
+    /// overwrites a newer one.
+    saves: Arc<(Mutex<()>, AtomicU64)>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -67,7 +78,8 @@ impl Symdex {
         Self {
             root,
             enabled,
-            lock: Arc::default(),
+            index: Arc::default(),
+            saves: Arc::default(),
             tool_router: Self::tool_router(),
         }
     }
@@ -85,12 +97,10 @@ impl Symdex {
             ))]));
         }
         let root = self.root.clone();
-        let lock = self.lock.clone();
+        let index = self.index.clone();
+        let saves = self.saves.clone();
         let res = tokio::task::spawn_blocking(move || {
-            let idx = {
-                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                query::fresh_index(&root)?
-            };
+            let idx = refresh(&root, &index, &saves)?;
             f(&root, &idx)
         })
         .await
@@ -103,13 +113,51 @@ impl Symdex {
     }
 }
 
-fn limited(hits: &[query::Hit], limit: Option<usize>, empty: &str) -> String {
+/// Bring the in-memory index up to date (loading it from disk on the first call) and
+/// persist it in the background when it changed.
+fn refresh(
+    root: &Path,
+    index: &Mutex<Option<Arc<Index>>>,
+    saves: &Arc<(Mutex<()>, AtomicU64)>,
+) -> Result<Arc<Index>> {
+    let mut slot = index.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = match slot.take() {
+        Some(idx) => Some(idx),
+        None => Index::load(root).ok().map(Arc::new),
+    };
+    let had_index = prev.is_some();
+    let (idx, stats) = Index::build(root, prev.as_deref())?;
+    let idx = Arc::new(idx);
+    *slot = Some(idx.clone());
+    if stats.changed() || !had_index {
+        let generation = saves.1.fetch_add(1, Ordering::SeqCst) + 1;
+        let (saves, snapshot, root) = (saves.clone(), idx.clone(), root.to_path_buf());
+        std::thread::spawn(move || {
+            let _guard = saves.0.lock().unwrap_or_else(|e| e.into_inner());
+            if saves.1.load(Ordering::SeqCst) == generation {
+                let _ = snapshot.save(&root);
+            }
+        });
+    }
+    Ok(idx)
+}
+
+/// Format at most `limit` hits, annotating only those that are shown.
+fn limited(
+    idx: &Index,
+    root: &Path,
+    mut hits: Vec<query::Hit>,
+    limit: Option<usize>,
+    empty: &str,
+) -> String {
     if hits.is_empty() {
         return format!("{empty}\n");
     }
     let limit = limit.unwrap_or(DEFAULT_LIMIT).max(1);
     let total = hits.len();
-    let mut out = query::format_hits(&hits[..total.min(limit)]);
+    hits.truncate(limit);
+    query::annotate(idx, root, &mut hits);
+    let mut out = query::format_hits(&hits);
     if total > limit {
         out.push_str(&format!(
             "... {} more (raise `limit` to see them)\n",
@@ -122,7 +170,7 @@ fn limited(hits: &[query::Hit], limit: Option<usize>, empty: &str) -> String {
 #[tool_router]
 impl Symdex {
     #[tool(
-        description = "Look up a symbol in one call: its definitions, then every reference, each with the enclosing function and the source line. Start here to answer \"where is X and what uses it\"; it usually makes reading the files unnecessary. Pass `Type.name` to narrow a common method name to one type.",
+        description = "Look up a symbol in one call: its definitions, then every reference, each with the enclosing function and the source line. Start here to answer \"where is X and what uses it\"; it usually makes reading the files unnecessary. Pass `Type.name` to narrow a common method name to one type. Name-based, so for exhaustive answers (renames, dead code) confirm with grep.",
         annotations(
             title = "Find symbol",
             read_only_hint = true,
@@ -136,16 +184,14 @@ impl Symdex {
         Parameters(args): Parameters<NameArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.with_index(move |root, idx| {
-            let mut defs = query::defs(idx, &args.name);
-            let mut refs = query::refs(idx, &args.name);
-            query::annotate(idx, root, &mut defs);
-            query::annotate(idx, root, &mut refs);
+            let defs = query::defs(idx, &args.name);
+            let refs = query::refs(idx, &args.name);
             Ok(format!(
                 "definitions ({}):\n{}references ({}):\n{}",
                 defs.len(),
-                limited(&defs, args.limit, "  none in this repository"),
+                limited(idx, root, defs, args.limit, NO_DEFS),
                 refs.len(),
-                limited(&refs, args.limit, "  none")
+                limited(idx, root, refs, args.limit, NO_REFS)
             ))
         })
         .await
@@ -165,9 +211,8 @@ impl Symdex {
         Parameters(args): Parameters<NameArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.with_index(move |root, idx| {
-            let mut hits = query::defs(idx, &args.name);
-            query::annotate(idx, root, &mut hits);
-            Ok(limited(&hits, args.limit, "no definitions found"))
+            let hits = query::defs(idx, &args.name);
+            Ok(limited(idx, root, hits, args.limit, NO_DEFS.trim_start()))
         })
         .await
     }
@@ -186,9 +231,8 @@ impl Symdex {
         Parameters(args): Parameters<NameArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.with_index(move |root, idx| {
-            let mut hits = query::refs(idx, &args.name);
-            query::annotate(idx, root, &mut hits);
-            Ok(limited(&hits, args.limit, "no references found"))
+            let hits = query::refs(idx, &args.name);
+            Ok(limited(idx, root, hits, args.limit, NO_REFS.trim_start()))
         })
         .await
     }
@@ -208,10 +252,11 @@ impl Symdex {
         Parameters(args): Parameters<FileArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.with_index(move |root, idx| {
-            let mut hits = query::outline(idx, root, Path::new(&args.path))?;
-            query::annotate(idx, root, &mut hits);
+            let hits = query::outline(idx, root, Path::new(&args.path))?;
             Ok(limited(
-                &hits,
+                idx,
+                root,
+                hits,
                 Some(usize::MAX),
                 "no definitions in this file",
             ))
@@ -247,16 +292,25 @@ impl ServerHandler for Symdex {
     fn get_info(&self) -> ServerConfig {
         let instructions = if self.enabled {
             format!(
-                "Symbol index for the repository at {}. Prefer these tools over grep to find \
-                 where something is defined or used (find_symbol answers both in one call), and run diff_impact after editing to see \
-                 which callers your change may affect. Names may be qualified (`Type.method`) \
-                 to narrow references to one type's member. Supported languages: {}.",
+                "Symbol index for the repository at {}. Use it first to find where code \
+                 symbols are defined or used (find_symbol answers both in one call), and run \
+                 diff_impact after editing to see which callers your change may affect. Names \
+                 may be qualified (`Type.method`) to narrow references to one type's member.\n\n\
+                 It is a fast first look, not the final word. It matches names syntactically \
+                 (no type checking) and only indexes {} source files under {} KiB. It does not \
+                 see strings, comments, config, docs, generated or vendored code, other \
+                 languages, dynamic calls (reflection, `getattr`, string dispatch), or uses \
+                 through import aliases and re-exports. When a result is empty, looks \
+                 incomplete, or must be exhaustive (renames, deletions, security fixes), \
+                 confirm with grep/Read or an LSP. Never conclude something is unused from \
+                 symdex alone.",
                 self.root.display(),
                 crate::lang::all()
                     .iter()
                     .map(|l| l.name)
                     .collect::<Vec<_>>()
-                    .join(", ")
+                    .join("/"),
+                crate::index::MAX_FILE_BYTES / 1024
             )
         } else {
             format!(

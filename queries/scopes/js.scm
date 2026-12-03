@@ -1,4 +1,5 @@
 ; Anonymous functions passed to a call: `onMount(() => { ... })`, `app.get('/', function () {})`.
+; Tagged as a "callback" definition named by the argument list; symdex names it after the
+; callee (`onMount callback`) and only uses it to say which code a reference sits in.
 (call_expression
-  function: (_) @callee
-  arguments: (arguments [(arrow_function) (function_expression)] @scope))
+  arguments: (arguments [(arrow_function) (function_expression)]) @name) @definition.callback

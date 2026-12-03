@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -12,12 +13,18 @@ use tree_sitter_tags::TagsContext;
 
 use crate::lang::{self, Lang};
 
-const INDEX_VERSION: u32 = 2;
+const INDEX_VERSION: u32 = 3;
 pub const INDEX_DIR: &str = ".symdex";
-const INDEX_FILE: &str = "index.json";
+const INDEX_FILE: &str = "index.bin";
+const MAGIC: &[u8; 8] = b"SYMDEX\0\0";
+
+/// Files larger than this are skipped: they are almost always generated (protobuf output,
+/// fixtures, bundles), slow to parse, and flood results. Search them with grep.
+pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[repr(u8)]
 pub enum Role {
     Def,
     Ref,
@@ -26,7 +33,9 @@ pub enum Role {
     Scope,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A symbol as extracted from source. The index stores these compactly (see `FileEntry`)
+/// and hands them back as borrowed `Sym`s.
+#[derive(Debug, Clone)]
 pub struct Symbol {
     pub name: String,
     /// Syntax type from the tags query, e.g. "function", "method", "type", "call".
@@ -39,38 +48,201 @@ pub struct Symbol {
     /// 1-based line range of the whole tagged node (e.g. the full function body).
     pub start_line: usize,
     pub end_line: usize,
-    /// Definitions: the class/type/impl this belongs to, e.g. `Index` for `impl Index { fn build }`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Definitions: the class/type/impl this belongs to, e.g. `Index` for `fn build` in
+    /// `impl Index`.
     pub container: Option<String>,
     /// References: what the name is accessed through, e.g. `Index` in `Index::build()` or
     /// `self` in `self.run()`. `Some("")` means a complex expression such as `a().b()`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qualifier: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FileEntry {
-    pub lang: String,
-    pub mtime_ns: u128,
-    pub size: u64,
-    pub symbols: Vec<Symbol>,
+/// A symbol borrowed from the index.
+#[derive(Debug, Clone, Copy)]
+pub struct Sym<'a> {
+    pub name: &'a str,
+    pub kind: &'a str,
+    pub role: Role,
+    pub line: usize,
+    pub col: usize,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub container: Option<&'a str>,
+    pub qualifier: Option<&'a str>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+const NONE: u32 = u32::MAX;
+
+/// Fixed-size symbol record; strings are ids into the file's string table.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Packed {
+    name: u32,
+    kind: u32,
+    container: u32,
+    qualifier: u32,
+    line: u32,
+    col: u32,
+    start_line: u32,
+    end_line: u32,
+    role: u8,
+}
+const PACKED_BYTES: usize = 33;
+
+/// One file's symbols. Every name, kind, container and qualifier is stored once in a sorted
+/// string table, so a lookup by name can skip the file with one binary search.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FileEntry {
+    pub mtime_ns: u128,
+    pub size: u64,
+    /// Concatenated strings, sorted and unique; `offsets` has one more entry than strings.
+    strings: String,
+    offsets: Vec<u32>,
+    syms: Vec<Packed>,
+}
+
+impl FileEntry {
+    fn new(mtime_ns: u128, size: u64, symbols: Vec<Symbol>) -> Self {
+        let mut table: Vec<&str> = symbols
+            .iter()
+            .flat_map(|s| {
+                [
+                    Some(s.name.as_str()),
+                    Some(s.kind.as_str()),
+                    s.container.as_deref(),
+                    s.qualifier.as_deref(),
+                ]
+            })
+            .flatten()
+            .collect();
+        table.sort_unstable();
+        table.dedup();
+        let mut strings = String::with_capacity(table.iter().map(|t| t.len()).sum());
+        let mut offsets = Vec::with_capacity(table.len() + 1);
+        offsets.push(0);
+        for t in &table {
+            strings.push_str(t);
+            offsets.push(strings.len() as u32);
+        }
+        let id = |t: &str| table.binary_search(&t).expect("interned") as u32;
+        let opt = |t: Option<&str>| t.map_or(NONE, id);
+        let syms = symbols
+            .iter()
+            .map(|s| Packed {
+                name: id(&s.name),
+                kind: id(&s.kind),
+                container: opt(s.container.as_deref()),
+                qualifier: opt(s.qualifier.as_deref()),
+                line: s.line as u32,
+                col: s.col as u32,
+                start_line: s.start_line as u32,
+                end_line: s.end_line as u32,
+                role: s.role as u8,
+            })
+            .collect();
+        FileEntry {
+            mtime_ns,
+            size,
+            strings,
+            offsets,
+            syms,
+        }
+    }
+
+    fn string(&self, id: u32) -> &str {
+        let (a, b) = (self.offsets[id as usize], self.offsets[id as usize + 1]);
+        &self.strings[a as usize..b as usize]
+    }
+
+    fn id_of(&self, s: &str) -> Option<u32> {
+        let (mut lo, mut hi) = (0, self.offsets.len() - 1);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match self.string(mid as u32).cmp(s) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(mid as u32),
+            }
+        }
+        None
+    }
+
+    fn view(&self, p: &Packed) -> Sym<'_> {
+        let opt = |id: u32| (id != NONE).then(|| self.string(id));
+        Sym {
+            name: self.string(p.name),
+            kind: self.string(p.kind),
+            role: match p.role {
+                0 => Role::Def,
+                1 => Role::Ref,
+                _ => Role::Scope,
+            },
+            line: p.line as usize,
+            col: p.col as usize,
+            start_line: p.start_line as usize,
+            end_line: p.end_line as usize,
+            container: opt(p.container),
+            qualifier: opt(p.qualifier),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.syms.len()
+    }
+
+    pub fn symbols(&self) -> impl Iterator<Item = Sym<'_>> {
+        self.syms.iter().map(|p| self.view(p))
+    }
+
+    /// Definitions only, skipping references without decoding them.
+    pub fn definitions(&self) -> impl Iterator<Item = Sym<'_>> {
+        self.syms
+            .iter()
+            .filter(|p| p.role == Role::Def as u8)
+            .map(|p| self.view(p))
+    }
+
+    /// Definitions and anonymous-callback scopes: everything a line can sit "in".
+    pub fn scopes(&self) -> impl Iterator<Item = Sym<'_>> {
+        self.syms
+            .iter()
+            .filter(|p| p.role != Role::Ref as u8)
+            .map(|p| self.view(p))
+    }
+
+    /// Symbols named `name`, without decoding the others.
+    pub fn named(&self, name: &str) -> impl Iterator<Item = Sym<'_>> {
+        let id = self.id_of(name);
+        self.syms
+            .iter()
+            .filter(move |p| Some(p.name) == id)
+            .map(|p| self.view(p))
+    }
+}
+
+#[derive(Debug)]
 pub struct Index {
-    pub version: u32,
     /// `lang::fingerprint()` of the build that wrote this index.
-    #[serde(default)]
     pub fingerprint: u64,
-    /// Keys are paths relative to the repo root, with `/` separators.
-    pub files: BTreeMap<String, FileEntry>,
+    /// Keys are paths relative to the repo root, with `/` separators. Entries are shared,
+    /// so refreshing an index in memory only copies pointers for unchanged files.
+    pub files: BTreeMap<String, Arc<FileEntry>>,
 }
 
 pub struct BuildStats {
     pub files: usize,
     pub reparsed: usize,
+    /// Files over `MAX_FILE_BYTES`, left out of the index.
+    pub skipped: usize,
+    /// Files in the previous index that no longer exist (or are no longer indexable).
+    pub removed: usize,
     pub symbols: usize,
     pub elapsed_ms: u128,
+}
+
+impl BuildStats {
+    /// Whether the index differs from the one it was built from.
+    pub fn changed(&self) -> bool {
+        self.reparsed > 0 || self.removed > 0
+    }
 }
 
 impl Index {
@@ -82,12 +254,7 @@ impl Index {
         let p = Self::path(root);
         let data = fs::read(&p)
             .with_context(|| format!("no index at {} (run `symdex index` first)", p.display()))?;
-        let idx: Index =
-            serde_json::from_slice(&data).context("index is corrupt; re-run `symdex index`")?;
-        anyhow::ensure!(
-            idx.version == INDEX_VERSION,
-            "index format changed; re-run `symdex index`"
-        );
+        let idx = codec::decode(&data).context("index is corrupt or from another version")?;
         anyhow::ensure!(
             idx.fingerprint == lang::fingerprint(),
             "index was built by a different symdex version; re-run `symdex index`"
@@ -103,36 +270,39 @@ impl Index {
         if !gi.exists() {
             fs::write(&gi, "*\n")?;
         }
-        let tmp = dir.join(format!("{INDEX_FILE}.tmp"));
-        fs::write(&tmp, serde_json::to_vec(self)?)?;
+        // Unique per process and thread: the CLI and a running server may save at once.
+        let tmp = dir.join(format!(
+            "{INDEX_FILE}.{}.{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::write(&tmp, codec::encode(self))?;
         fs::rename(&tmp, Self::path(root))?;
+        // Index format 2 and earlier.
+        let _ = fs::remove_file(dir.join("index.json"));
         Ok(())
     }
 
     /// Walk `root` (respecting .gitignore), reuse entries whose mtime and size are unchanged,
     /// and re-parse the rest in parallel.
-    pub fn build(root: &Path, previous: Option<Index>) -> Result<(Self, BuildStats)> {
+    pub fn build(root: &Path, previous: Option<&Index>) -> Result<(Self, BuildStats)> {
         let start = Instant::now();
-        let mut prev = previous.map(|i| i.files).unwrap_or_default();
+        let empty = BTreeMap::new();
+        let prev = previous.map_or(&empty, |i| &i.files);
 
-        let candidates: Vec<(String, PathBuf, &'static Lang, u128, u64)> =
-            ignore::WalkBuilder::new(root)
-                .build()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-                .filter_map(|e| {
-                    let lang = lang::for_path(e.path())?;
-                    let meta = e.metadata().ok()?;
-                    let mtime = meta
-                        .modified()
-                        .ok()?
-                        .duration_since(UNIX_EPOCH)
-                        .ok()?
-                        .as_nanos();
-                    let rel = rel_key(root, e.path())?;
-                    Some((rel, e.into_path(), lang, mtime, meta.len()))
-                })
-                .collect();
+        let skipped = std::sync::atomic::AtomicUsize::new(0);
+        // Walk in parallel: on large repos stat-ing every file is most of a no-op refresh.
+        let found = std::sync::Mutex::new(Vec::new());
+        ignore::WalkBuilder::new(root).build_parallel().run(|| {
+            let (found, skipped) = (&found, &skipped);
+            Box::new(move |e| {
+                if let Some(c) = e.ok().and_then(|e| candidate(root, e, skipped)) {
+                    found.lock().unwrap_or_else(|e| e.into_inner()).push(c);
+                }
+                ignore::WalkState::Continue
+            })
+        });
+        let candidates = found.into_inner().unwrap_or_else(|e| e.into_inner());
 
         let (fresh, stale): (Vec<_>, Vec<_>) =
             candidates
@@ -142,42 +312,36 @@ impl Index {
                         .is_some_and(|f| f.mtime_ns == *mtime && f.size == *size)
                 });
 
-        let reparsed: Vec<(String, FileEntry)> = stale
+        let reparsed: Vec<(String, Arc<FileEntry>)> = stale
             .into_par_iter()
             .map_init(TagsContext::new, |ctx, (rel, path, lang, mtime, size)| {
                 let symbols = match fs::read(&path) {
                     Ok(src) => extract_file(ctx, lang, &src),
                     Err(_) => Vec::new(),
                 };
-                (
-                    rel,
-                    FileEntry {
-                        lang: lang.name.to_string(),
-                        mtime_ns: mtime,
-                        size,
-                        symbols,
-                    },
-                )
+                (rel, Arc::new(FileEntry::new(mtime, size, symbols)))
             })
             .collect();
 
         let mut files = BTreeMap::new();
         for (rel, ..) in fresh {
-            let entry = prev.remove(&rel).expect("partitioned on presence");
+            let entry = prev[&rel].clone();
             files.insert(rel, entry);
         }
         let reparsed_count = reparsed.len();
         files.extend(reparsed);
+        let removed = prev.keys().filter(|k| !files.contains_key(*k)).count();
 
         let stats = BuildStats {
             files: files.len(),
             reparsed: reparsed_count,
-            symbols: files.values().map(|f| f.symbols.len()).sum(),
+            skipped: skipped.into_inner(),
+            removed,
+            symbols: files.values().map(|f| f.len()).sum(),
             elapsed_ms: start.elapsed().as_millis(),
         };
         Ok((
             Index {
-                version: INDEX_VERSION,
                 fingerprint: lang::fingerprint(),
                 files,
             },
@@ -186,11 +350,46 @@ impl Index {
     }
 
     /// Every symbol with its file, in path order.
-    pub fn symbols(&self) -> impl Iterator<Item = (&str, &Symbol)> {
+    #[cfg(test)]
+    pub fn symbols(&self) -> impl Iterator<Item = (&str, Sym<'_>)> {
         self.files
             .iter()
-            .flat_map(|(path, f)| f.symbols.iter().map(move |s| (path.as_str(), s)))
+            .flat_map(|(path, f)| f.symbols().map(move |s| (path.as_str(), s)))
     }
+
+    /// Every symbol named `name`, in path order.
+    pub fn named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = (&'a str, Sym<'a>)> {
+        self.files
+            .iter()
+            .flat_map(move |(path, f)| f.named(name).map(move |s| (path.as_str(), s)))
+    }
+}
+
+type Candidate = (String, PathBuf, &'static Lang, u128, u64);
+
+/// A file worth indexing: (relative key, path, language, mtime, size).
+fn candidate(
+    root: &Path,
+    e: ignore::DirEntry,
+    skipped: &std::sync::atomic::AtomicUsize,
+) -> Option<Candidate> {
+    if !e.file_type()?.is_file() {
+        return None;
+    }
+    let lang = lang::for_path(e.path())?;
+    let meta = e.metadata().ok()?;
+    if meta.len() > MAX_FILE_BYTES {
+        skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let rel = rel_key(root, e.path())?;
+    Some((rel, e.into_path(), lang, mtime, meta.len()))
 }
 
 /// Extract symbols from a file, handling languages whose code is embedded in markup
@@ -209,12 +408,43 @@ pub(crate) fn extract(ctx: &mut TagsContext, lang: &Lang, src: &[u8]) -> Vec<Sym
     };
     let line_starts = line_starts(src);
     let line_of = |byte: usize| line_starts.partition_point(|&s| s <= byte); // 1-based
-    let mut syms: Vec<Symbol> = tags
-        .filter_map(|t| t.ok())
-        .filter(|t| t.range.start != usize::MAX) // tree-sitter-tags marks ignored tags this way
-        .map(|t| Symbol {
+    let mut syms: Vec<Symbol> = Vec::new();
+    for t in tags.filter_map(|t| t.ok()) {
+        if t.range.start == usize::MAX {
+            continue; // tree-sitter-tags marks ignored tags this way
+        }
+        let kind = lang.config().syntax_type_name(t.syntax_type_id);
+        if kind == "callback" {
+            // An anonymous function passed to a call; the "name" is the argument list.
+            let (start, end) = (line_of(t.name_range.start), line_of(t.name_range.end - 1));
+            if start == end
+                || syms
+                    .last()
+                    .is_some_and(|l| l.role == Role::Scope && l.line == start)
+            {
+                continue;
+            }
+            let callee = &src[t.range.start..t.name_range.start];
+            let mut name: String = String::from_utf8_lossy(callee).split_whitespace().collect();
+            if name.chars().count() > 40 {
+                name = format!("{}…", name.chars().take(40).collect::<String>());
+            }
+            syms.push(Symbol {
+                name: format!("{name} callback"),
+                kind: kind.to_string(),
+                role: Role::Scope,
+                line: start,
+                col: t.span.start.column + 1,
+                start_line: start,
+                end_line: end,
+                container: None,
+                qualifier: None,
+            });
+            continue;
+        }
+        syms.push(Symbol {
             name: String::from_utf8_lossy(&src[t.name_range.clone()]).into_owned(),
-            kind: lang.config().syntax_type_name(t.syntax_type_id).to_string(),
+            kind: kind.to_string(),
             role: if t.is_definition {
                 Role::Def
             } else {
@@ -227,108 +457,54 @@ pub(crate) fn extract(ctx: &mut TagsContext, lang: &Lang, src: &[u8]) -> Vec<Sym
             container: None,
             // The qualifier for defs (e.g. C++ `Widget::helper`) seeds the container below.
             qualifier: qualifier_before(src, t.name_range.start),
-        })
-        .collect();
-
-    let lines: Vec<&[u8]> = src.split(|&b| b == b'\n').collect();
-    let containers: Vec<Option<String>> = syms
-        .iter()
-        .map(|s| {
-            if s.role != Role::Def {
-                return None;
-            }
-            // 1. Innermost enclosing class-like definition (class bodies, traits, interfaces).
-            let enclosing = syms
-                .iter()
-                .filter(|o| {
-                    o.role == Role::Def
-                        && is_type_kind(&o.kind)
-                        && o.start_line <= s.start_line
-                        && s.end_line <= o.end_line
-                        && (o.start_line, o.end_line) != (s.start_line, s.end_line)
-                })
-                .min_by_key(|o| o.end_line - o.start_line);
-            if let Some(o) = enclosing {
-                return Some(o.name.clone());
-            }
-            // 2. Explicit qualification on the definition: C++ `Widget::helper`, JS `Foo.bar = ...`.
-            if let Some(q) = s.qualifier.as_deref().filter(|q| !q.is_empty()) {
-                return Some(q.to_string());
-            }
-            let first = lines.get(s.start_line - 1).copied().unwrap_or_default();
-            // 3. Go method receivers: `func (s *Server) Name(`.
-            if lang.name == "go" {
-                return go_receiver(first);
-            }
-            // 4. Rust methods: the nearest enclosing `impl ... Type {` by indentation.
-            if lang.name == "rust" {
-                return rust_impl_type(&lines, s.start_line - 1);
-            }
-            None
-        })
-        .collect();
-    for (s, c) in syms.iter_mut().zip(containers) {
-        if s.role == Role::Def {
-            s.container = c;
-            s.qualifier = None;
-        }
+        });
     }
-    syms.extend(scopes(lang, src));
+    assign_containers(lang, src, &mut syms);
     syms
 }
 
-/// Multi-line anonymous functions passed to calls, named after the call: `onMount callback`.
-fn scopes(lang: &Lang, src: &[u8]) -> Vec<Symbol> {
-    use tree_sitter::{Parser, QueryCursor, StreamingIterator};
-    let Some(query) = lang.scope_query() else {
-        return Vec::new();
-    };
-    thread_local! {
-        static PARSER: std::cell::RefCell<Parser> = std::cell::RefCell::new(Parser::new());
-    }
-    let Some(tree) = PARSER.with_borrow_mut(|p| {
-        p.set_language(lang.language()).ok()?;
-        p.parse(src, None)
-    }) else {
-        return Vec::new();
-    };
-    let (Some(callee_ix), Some(scope_ix)) = (
-        query.capture_index_for_name("callee"),
-        query.capture_index_for_name("scope"),
-    ) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(query, tree.root_node(), src);
-    while let Some(m) = matches.next() {
-        let node = |ix| m.captures().iter().find(|c| c.index == ix).map(|c| c.node);
-        let (Some(callee), Some(scope)) = (node(callee_ix), node(scope_ix)) else {
-            continue;
-        };
-        let (start, end) = (scope.start_position(), scope.end_position());
-        if start.row == end.row {
-            continue;
+/// Set each definition's container: the innermost enclosing class-like definition, else an
+/// explicit qualifier (C++ `Widget::helper`), else the Go receiver or Rust `impl` type.
+fn assign_containers(lang: &Lang, src: &[u8], syms: &mut [Symbol]) {
+    let lines: Vec<&[u8]> = src.split(|&b| b == b'\n').collect();
+    // Sweep definitions outermost-first, keeping a stack of open class-like definitions.
+    let mut order: Vec<usize> = (0..syms.len())
+        .filter(|&i| syms[i].role == Role::Def)
+        .collect();
+    order.sort_by_key(|&i| (syms[i].start_line, std::cmp::Reverse(syms[i].end_line)));
+    let mut open: Vec<usize> = Vec::new();
+    let mut containers: Vec<(usize, Option<String>)> = Vec::with_capacity(order.len());
+    for &i in &order {
+        let s = &syms[i];
+        while open
+            .last()
+            .is_some_and(|&o| syms[o].end_line < s.start_line)
+        {
+            open.pop();
         }
-        let mut name: String = String::from_utf8_lossy(&src[callee.byte_range()])
-            .split_whitespace()
-            .collect();
-        if name.chars().count() > 40 {
-            name = format!("{}…", name.chars().take(40).collect::<String>());
-        }
-        out.push(Symbol {
-            name: format!("{name} callback"),
-            kind: "callback".to_string(),
-            role: Role::Scope,
-            line: start.row + 1,
-            col: start.column + 1,
-            start_line: start.row + 1,
-            end_line: end.row + 1,
-            container: None,
-            qualifier: None,
+        let enclosing = open.iter().rev().map(|&o| &syms[o]).find(|o| {
+            s.end_line <= o.end_line && (o.start_line, o.end_line) != (s.start_line, s.end_line)
         });
+        let container = if let Some(o) = enclosing {
+            Some(o.name.clone())
+        } else if let Some(q) = s.qualifier.as_deref().filter(|q| !q.is_empty()) {
+            Some(q.to_string())
+        } else if lang.name == "go" {
+            go_receiver(lines.get(s.start_line - 1).copied().unwrap_or_default())
+        } else if lang.name == "rust" {
+            rust_impl_type(&lines, s.start_line - 1)
+        } else {
+            None
+        };
+        containers.push((i, container));
+        if is_type_kind(&s.kind) {
+            open.push(i);
+        }
     }
-    out
+    for (i, c) in containers {
+        syms[i].container = c;
+        syms[i].qualifier = None;
+    }
 }
 
 pub fn is_type_kind(kind: &str) -> bool {
@@ -479,6 +655,153 @@ pub fn rel_key(root: &Path, path: &Path) -> Option<String> {
     )
 }
 
+/// The on-disk format: a header, then per file its path, metadata, string table and
+/// fixed-size symbol records, all little-endian. Decoding is a few bulk copies per file.
+mod codec {
+    use super::*;
+
+    pub fn encode(idx: &Index) -> Vec<u8> {
+        let total: usize = idx
+            .files
+            .iter()
+            .map(|(k, f)| {
+                64 + k.len() + f.strings.len() + 4 * f.offsets.len() + PACKED_BYTES * f.syms.len()
+            })
+            .sum();
+        let mut out = Vec::with_capacity(32 + total);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&INDEX_VERSION.to_le_bytes());
+        out.extend_from_slice(&idx.fingerprint.to_le_bytes());
+        out.extend_from_slice(&(idx.files.len() as u64).to_le_bytes());
+        for (path, f) in &idx.files {
+            bytes(&mut out, path.as_bytes());
+            out.extend_from_slice(&f.mtime_ns.to_le_bytes());
+            out.extend_from_slice(&f.size.to_le_bytes());
+            bytes(&mut out, f.strings.as_bytes());
+            out.extend_from_slice(&(f.offsets.len() as u32).to_le_bytes());
+            for o in &f.offsets {
+                out.extend_from_slice(&o.to_le_bytes());
+            }
+            out.extend_from_slice(&(f.syms.len() as u32).to_le_bytes());
+            for p in &f.syms {
+                for v in [
+                    p.name,
+                    p.kind,
+                    p.container,
+                    p.qualifier,
+                    p.line,
+                    p.col,
+                    p.start_line,
+                    p.end_line,
+                ] {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                out.push(p.role);
+            }
+        }
+        out
+    }
+
+    fn bytes(out: &mut Vec<u8>, b: &[u8]) {
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    }
+
+    struct Reader<'a>(&'a [u8]);
+
+    impl<'a> Reader<'a> {
+        fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+            anyhow::ensure!(self.0.len() >= n, "truncated");
+            let (a, b) = self.0.split_at(n);
+            self.0 = b;
+            Ok(a)
+        }
+        fn u32(&mut self) -> Result<u32> {
+            Ok(u32::from_le_bytes(self.take(4)?.try_into()?))
+        }
+        fn u64(&mut self) -> Result<u64> {
+            Ok(u64::from_le_bytes(self.take(8)?.try_into()?))
+        }
+        fn u128(&mut self) -> Result<u128> {
+            Ok(u128::from_le_bytes(self.take(16)?.try_into()?))
+        }
+        fn string(&mut self) -> Result<String> {
+            let n = self.u32()? as usize;
+            Ok(std::str::from_utf8(self.take(n)?)?.to_string())
+        }
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Index> {
+        let mut r = Reader(data);
+        anyhow::ensure!(r.take(8)? == MAGIC, "not a symdex index");
+        let version = r.u32()?;
+        anyhow::ensure!(version == INDEX_VERSION, "index format {version}");
+        let fingerprint = r.u64()?;
+        let n = r.u64()? as usize;
+        let mut files = BTreeMap::new();
+        for _ in 0..n {
+            let path = r.string()?;
+            let mtime_ns = r.u128()?;
+            let size = r.u64()?;
+            let strings = r.string()?;
+            let n_off = r.u32()? as usize;
+            let offsets: Vec<u32> = r
+                .take(4 * n_off)?
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            anyhow::ensure!(
+                !offsets.is_empty()
+                    && offsets.windows(2).all(|w| w[0] <= w[1])
+                    && *offsets.last().unwrap() as usize == strings.len()
+                    && offsets
+                        .iter()
+                        .all(|&o| strings.is_char_boundary(o as usize)),
+                "bad string table"
+            );
+            let n_strings = (n_off - 1) as u32;
+            let n_syms = r.u32()? as usize;
+            let raw = r.take(PACKED_BYTES * n_syms)?;
+            let mut syms = Vec::with_capacity(n_syms);
+            for c in raw.as_chunks::<PACKED_BYTES>().0 {
+                let v = |i: usize| u32::from_le_bytes(c[4 * i..4 * i + 4].try_into().unwrap());
+                let p = Packed {
+                    name: v(0),
+                    kind: v(1),
+                    container: v(2),
+                    qualifier: v(3),
+                    line: v(4),
+                    col: v(5),
+                    start_line: v(6),
+                    end_line: v(7),
+                    role: c[32],
+                };
+                let ok = |id: u32| id < n_strings;
+                let opt = |id: u32| id == NONE || id < n_strings;
+                anyhow::ensure!(
+                    ok(p.name) && ok(p.kind) && opt(p.container) && opt(p.qualifier) && p.role <= 2,
+                    "bad symbol"
+                );
+                syms.push(p);
+            }
+            files.insert(
+                path,
+                Arc::new(FileEntry {
+                    mtime_ns,
+                    size,
+                    strings,
+                    offsets,
+                    syms,
+                }),
+            );
+        }
+        anyhow::ensure!(r.0.is_empty(), "trailing data");
+        Ok(Index { fingerprint, files })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,12 +934,12 @@ mod tests {
         assert_eq!((stats.files, stats.reparsed), (2, 2));
         idx.save(dir.path()).unwrap();
 
-        let (_, stats) = Index::build(dir.path(), Some(Index::load(dir.path()).unwrap())).unwrap();
+        let (_, stats) = Index::build(dir.path(), Some(&Index::load(dir.path()).unwrap())).unwrap();
         assert_eq!(stats.reparsed, 0);
 
         fs::write(dir.path().join("b.rs"), "fn b() {}\nfn c() {}\n").unwrap();
         let (idx, stats) =
-            Index::build(dir.path(), Some(Index::load(dir.path()).unwrap())).unwrap();
+            Index::build(dir.path(), Some(&Index::load(dir.path()).unwrap())).unwrap();
         assert_eq!(stats.reparsed, 1);
         assert!(idx.symbols().any(|(p, s)| p == "b.rs" && s.name == "c"));
 
@@ -625,5 +948,71 @@ mod tests {
         idx.fingerprint ^= 1;
         idx.save(dir.path()).unwrap();
         assert!(Index::load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn codec_round_trips_and_rejects_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("a.rs"),
+            "struct S;
+impl S {
+    fn f(&self) {
+        self.g();
+        crate::h();
+    }
+}
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("b.go"),
+            "package b
+func B() { B() }
+",
+        )
+        .unwrap();
+        let (idx, _) = Index::build(dir.path(), None).unwrap();
+        let bytes = codec::encode(&idx);
+        let back = codec::decode(&bytes).unwrap();
+        let all = |i: &Index| -> Vec<String> {
+            i.symbols()
+                .map(|(p, s)| {
+                    format!(
+                        "{p} {} {:?} {} {} {}:{} {}-{} {:?} {:?}",
+                        s.name,
+                        s.role,
+                        s.kind,
+                        p.len(),
+                        s.line,
+                        s.col,
+                        s.start_line,
+                        s.end_line,
+                        s.container,
+                        s.qualifier
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(all(&idx), all(&back));
+        assert!(all(&idx).len() > 5);
+        // Truncated or trailing data is an error, never a panic or a partial index.
+        for cut in [0, 8, bytes.len() / 2, bytes.len() - 1] {
+            assert!(codec::decode(&bytes[..cut]).is_err(), "cut at {cut}");
+        }
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(codec::decode(&extra).is_err());
+    }
+
+    #[test]
+    fn oversized_files_are_skipped_and_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("small.js"), "function a() {}\n").unwrap();
+        let big = "function b() {}\n".repeat(MAX_FILE_BYTES as usize / 16 + 1);
+        fs::write(dir.path().join("bundle.js"), big).unwrap();
+        let (idx, stats) = Index::build(dir.path(), None).unwrap();
+        assert_eq!((stats.files, stats.skipped), (1, 1));
+        assert!(idx.files.contains_key("small.js"));
     }
 }

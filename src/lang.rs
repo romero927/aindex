@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-use tree_sitter::{Language, Query};
+use tree_sitter::Language;
 use tree_sitter_tags::TagsConfiguration;
 
 pub struct Lang {
@@ -20,10 +20,6 @@ pub struct Lang {
     /// Compiled on first use: query compilation dominates startup, so a repo only pays for
     /// the languages it actually contains.
     config: OnceLock<TagsConfiguration>,
-    /// Optional query with `@callee` and `@scope` captures for anonymous functions passed to
-    /// calls, so references inside `onMount(() => { ... })` can say where they are.
-    scopes: Option<&'static str>,
-    scope_query: OnceLock<Query>,
 }
 
 impl Lang {
@@ -34,23 +30,12 @@ impl Lang {
         })
     }
 
-    pub fn language(&self) -> &Language {
-        &self.language
-    }
-
-    pub fn scope_query(&self) -> Option<&Query> {
-        let src = self.scopes?;
-        Some(self.scope_query.get_or_init(|| {
-            Query::new(&self.language, src)
-                .unwrap_or_else(|e| panic!("invalid scope query for {}: {e}", self.name))
-        }))
-    }
-
-    fn with_scopes(self, scopes: &'static str) -> Self {
-        Lang {
-            scopes: Some(scopes),
-            ..self
-        }
+    /// Append a query tagging anonymous functions passed to calls as `@definition.callback`,
+    /// so references inside `onMount(() => { ... })` can say where they are.
+    fn with_scopes(mut self, scopes: &'static str) -> Self {
+        self.query.push('\n');
+        self.query.push_str(scopes);
+        self
     }
 }
 
@@ -67,8 +52,6 @@ fn lang(
         language,
         query: queries.join("\n"),
         config: OnceLock::new(),
-        scopes: None,
-        scope_query: OnceLock::new(),
     }
 }
 
@@ -205,7 +188,7 @@ pub fn fingerprint() -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     env!("CARGO_PKG_VERSION").hash(&mut h);
     for l in all() {
-        (l.name, l.extensions, l.embedded, &l.query, l.scopes).hash(&mut h);
+        (l.name, l.extensions, l.embedded, &l.query).hash(&mut h);
     }
     h.finish()
 }
@@ -229,7 +212,6 @@ mod tests {
         assert_eq!(super::all().len(), 12);
         for lang in super::all() {
             lang.config();
-            lang.scope_query();
         }
     }
 

@@ -92,14 +92,17 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Index { full } => {
             let prev = if full { None } else { Index::load(&root).ok() };
-            let (idx, stats) = Index::build(&root, prev)?;
-            idx.save(&root)?;
+            let prev_missing = prev.is_none();
+            let (idx, stats) = Index::build(&root, prev.as_ref())?;
+            if stats.changed() || prev_missing {
+                idx.save(&root)?;
+            }
             if cli.json {
                 println!(
                     "{}",
                     serde_json::json!({
                         "files": stats.files, "reparsed": stats.reparsed,
-                        "symbols": stats.symbols, "elapsed_ms": stats.elapsed_ms,
+                        "skipped": stats.skipped, "symbols": stats.symbols, "elapsed_ms": stats.elapsed_ms,
                     })
                 );
             } else {
@@ -107,6 +110,13 @@ fn main() -> Result<()> {
                     "indexed {} files ({} re-parsed), {} symbols in {} ms",
                     stats.files, stats.reparsed, stats.symbols, stats.elapsed_ms
                 );
+                if stats.skipped > 0 {
+                    println!(
+                        "skipped {} files over {} KiB (likely generated; grep them instead)",
+                        stats.skipped,
+                        index::MAX_FILE_BYTES / 1024
+                    );
+                }
             }
         }
         Cmd::Def { name } => {
@@ -147,7 +157,7 @@ fn print_hits(json: bool, hits: &[query::Hit]) -> Result<()> {
         return print_json(hits);
     }
     if hits.is_empty() {
-        eprintln!("no matches");
+        eprintln!("no matches in indexed source files (try grep for anything symdex doesn't see)");
     }
     print!("{}", query::format_hits(hits));
     Ok(())

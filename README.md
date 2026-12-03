@@ -7,11 +7,11 @@ $ symdex index
 indexed 100 files (100 re-parsed), 15378 symbols in 73 ms
 
 $ symdex def build
-src/index.rs:114:12  method  Index.build  | pub fn build(root: &Path, previous: Option<Index>) -> Result<(Self, BuildStats)> {
+src/index.rs:114:12  method  Index.build  | pub fn build(root: &Path, previous: Option<&Index>) -> Result<(Self, BuildStats)> {
 src/lang.rs:75:4  function  build  | fn build() -> Vec<Lang> {
 
 $ symdex refs Index.build      # only calls that may target Index::build
-src/query.rs:94:31  call  build  in fresh_index  | let (idx, stats) = Index::build(root, prev)?;
+src/query.rs:94:31  call  build  in fresh_index  | let (idx, stats) = Index::build(root, prev.as_ref())?;
 ...
 
 $ symdex refs start            # code inside anonymous callbacks is named after the call
@@ -99,7 +99,7 @@ Every tool is marked read-only (`readOnlyHint`), so clients that auto-approve re
 
 Every line carries its source line and enclosing function, as in the CLI. `find_symbol`, `file_outline` and `diff_impact` set `_meta["anthropic/alwaysLoad"]`, so Claude Code loads them up front instead of deferring them behind a tool search, which would cost the agent a turn before its first lookup.
 
-Results are plain text lines to keep them cheap in a model's context. Lists are capped at 200 by default, with a note saying how many were left out. Every call refreshes the index first, so the agent's own edits show up straight away.
+Results are plain text lines to keep them cheap in a model's context. Lists are capped at 200 by default, with a note saying how many were left out. The server keeps the index in memory and refreshes it incrementally before every call, so the agent's own edits show up straight away; changes are saved to disk in the background.
 
 ## Languages
 
@@ -125,7 +125,9 @@ Adding a language takes one grammar crate and one entry in [`src/lang.rs`](src/l
 1. **Walk:** the [`ignore`](https://crates.io/crates/ignore) crate, the same walker ripgrep uses, lists files and respects `.gitignore`.
 2. **Diff against the last index:** files whose size and mtime match are reused as-is.
 3. **Parse in parallel:** [`rayon`](https://crates.io/crates/rayon) gives each worker thread its own `TagsContext`. [`tree-sitter-tags`](https://crates.io/crates/tree-sitter-tags) yields each definition or reference with its name position and the line span of the whole node.
-4. **Save:** the result is written atomically to `.symdex/index.json`, along with a fingerprint of the symdex version and every language's queries. When the fingerprint changes (after an upgrade), the whole index is rebuilt rather than mixing old and new extraction rules.
+4. **Save:** the result is written atomically to `.symdex/index.bin`, along with a fingerprint of the symdex version and every language's queries. When the fingerprint changes (after an upgrade), the whole index is rebuilt rather than mixing old and new extraction rules. Nothing is written when no file changed.
+
+The index is compact: each file stores its distinct names once in a sorted string table, and every symbol is a fixed 33-byte record of ids and positions. A query binary-searches each file's table for the name, so files that never mention it are skipped without decoding anything. Files over 1 MiB (bundles, minified or generated code) are skipped and counted in `symdex index` output.
 
 `impact` parses `git diff -U0 REV`, so brand-new untracked files aren't counted until they're added with `git add`. A definition counts as changed when any changed line falls inside its span. Its callers are the references with the same name, excluding references inside the definition itself.
 
@@ -138,6 +140,52 @@ symdex does no type checking, which keeps it fast and language-agnostic. Instead
 
 A reference to `Type.name` is kept when it is qualified by `Type`; when it goes through `self`/`this`/`Self` inside that type, or is a bare call inside it; or when its receiver can't be known (a variable or a call result). It is dropped when it goes through a *different* known type or module, or through `self` in another type. The same rules apply to `impact` callers and to unqualified `refs NAME`, which keeps references that may target any of `NAME`'s definitions. The result is usually a small superset of the true callers. It can miss calls that symdex can't see through: an inherited method called as `self.name()` from a subclass, or a call through an import alias. Use the unqualified name when in doubt.
 
+## Performance
+
+Release build on a 4-core Intel i5-4690K (2014), with shallow clones of two large repositories:
+
+| | VS Code (16.8k files) | Kubernetes (18.4k files) |
+|---|---|---|
+| Symbols | 3.3 M | 3.5 M |
+| Full index | 17.4 s | 11.5 s |
+| Index on disk | 127 MB | 126 MB |
+| Refresh, nothing changed | 0.20 s | 0.21 s |
+| `symdex def main` | 0.21 s | 0.23 s |
+| `symdex refs` on a hot name | 0.58 s (`dispose`, 16k refs) | 0.34 s (`Get`, 5.1k refs) |
+| MCP `find_symbol`, warm server | ~0.1 s | ~0.1 s |
+
+Parsing is about two thirds of indexing time and the tags query most of the rest, so a full index runs close to tree-sitter's own speed. Re-indexing after an edit only re-parses changed files. A small repo (100 files) indexes in under 0.1 s.
+
+## Limits: when to use grep or an LSP instead
+
+symdex is a fast first look, not the final word. Agents should treat it the way they treat grep: as evidence, not proof. It does not see:
+
+- Anything that isn't a code symbol: strings, comments, docs, config files, SQL, templates.
+- Languages it doesn't support, files over 1 MiB, and files ignored by `.gitignore` (vendored or generated code).
+- Dynamic uses: reflection, `getattr`, string-keyed dispatch, dependency injection by name.
+- Uses through import aliases and re-exports (`import { build as make }`), or an inherited method called as `self.name()` from a subclass when you ask for `Base.name`.
+- Types: two unrelated `run` methods on values of unknown type both match.
+
+When a result is empty, looks incomplete, or has to be exhaustive (a rename, deleting "unused" code, a security fix), confirm with grep or an LSP. The MCP server tells agents this in its instructions, and empty results say what symdex can't see rather than just "none".
+
+## Pairing with an LSP
+
+symdex answers "where is this name" in one cheap call across a whole repo; a language server answers type-aware questions (go to definition of *this* call, find references, rename, diagnostics) but is slower to start and works one position at a time. They complement each other: use symdex to find the place, an LSP to be sure.
+
+Claude Code can talk to language servers through code-intelligence plugins from the official marketplace. Install the server binary so it is on `PATH`, then the plugin with `/plugin install NAME@claude-plugins-official`:
+
+| Language | Plugin | Server to install |
+|---|---|---|
+| Go | `gopls-lsp` | `go install golang.org/x/tools/gopls@latest` |
+| Rust | `rust-analyzer-lsp` | `rustup component add rust-analyzer` |
+| TypeScript / JavaScript | `typescript-lsp` | `npm i -g typescript typescript-language-server` |
+| Python | `pyright-lsp` | `npm i -g pyright` (or `pip install pyright`) |
+| C / C++ | `clangd-lsp` | `clangd` from LLVM; needs a `compile_commands.json` |
+| Java | `jdtls-lsp` | Eclipse JDT Language Server (`jdtls`) |
+| C# | `csharp-lsp` | `dotnet tool install -g csharp-ls` |
+
+Svelte and Vue have no official plugin; their language servers (`svelte-language-server`, `@vue/language-server`) can be added as a custom plugin. Other plugins in the marketplace cover Kotlin, Swift, PHP, Ruby and Lua, which symdex doesn't index.
+
 ## Roadmap
 
 - [x] JavaScript/TypeScript, Python, C/C++, Java, C#
@@ -146,7 +194,7 @@ A reference to `Type.name` is kept when it is qualified by `Type`; when it goes 
 - [ ] `--watch` mode using `notify`
 - [x] Container/qualifier-aware reference matching to cut false positives
 - [ ] Import-aware matching (resolve `use`/`import` aliases)
-- [ ] Binary index format (e.g. `rkyv`) and benchmarks on large repos
+- [x] Compact binary index and benchmarks on large repos
 
 ## Development
 

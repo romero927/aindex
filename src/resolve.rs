@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use crate::index::{Index, Role, Symbol, is_type_kind};
+use crate::index::{Index, Sym, is_type_kind};
 
 /// Receivers that mean "the enclosing type".
 const SELF_WORDS: &[&str] = &["self", "this", "Self", "cls", "me", "Me"];
@@ -28,6 +28,29 @@ pub fn split_qualified(name: &str) -> (Option<&str>, &str) {
     (None, name)
 }
 
+/// The containers a set of definitions live in, for [`Resolver::may_target_any`].
+#[derive(Default)]
+pub struct Targets<'a> {
+    /// Some definition is free (no container, or a type matched by bare name).
+    pub free: bool,
+    pub types: HashSet<&'a str>,
+}
+
+impl<'a> Targets<'a> {
+    pub fn add(&mut self, t: Option<&'a str>) {
+        match t {
+            Some(t) => {
+                self.types.insert(t);
+            }
+            None => self.free = true,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.free && self.types.is_empty()
+    }
+}
+
 pub struct Resolver<'a> {
     idx: &'a Index,
     /// Names of every class/struct/interface/... definition.
@@ -40,11 +63,13 @@ impl<'a> Resolver<'a> {
     pub fn new(idx: &'a Index) -> Self {
         let mut types = HashSet::new();
         let mut modules = HashSet::new();
-        for (_, s) in idx.symbols().filter(|(_, s)| s.role == Role::Def) {
-            if is_type_kind(&s.kind) {
-                types.insert(s.name.as_str());
-            } else if s.kind == "module" || s.kind == "namespace" || s.kind == "package" {
-                modules.insert(s.name.as_str());
+        for f in idx.files.values() {
+            for s in f.definitions() {
+                if is_type_kind(s.kind) {
+                    types.insert(s.name);
+                } else if matches!(s.kind, "module" | "namespace" | "package") {
+                    modules.insert(s.name);
+                }
             }
         }
         Resolver {
@@ -57,14 +82,13 @@ impl<'a> Resolver<'a> {
     /// The type that code at `line` of `path` belongs to, if any.
     pub fn context_type(&self, path: &str, line: usize) -> Option<&'a str> {
         let file = self.idx.files.get(path)?;
-        file.symbols
-            .iter()
-            .filter(|s| s.role == Role::Def && s.start_line <= line && line <= s.end_line)
+        file.definitions()
+            .filter(|s| s.start_line <= line && line <= s.end_line)
             .filter_map(|s| {
-                let ty = if is_type_kind(&s.kind) {
-                    Some(s.name.as_str())
+                let ty = if is_type_kind(s.kind) {
+                    Some(s.name)
                 } else {
-                    s.container.as_deref()
+                    s.container
                 };
                 ty.map(|t| (s.end_line - s.start_line, t))
             })
@@ -74,8 +98,8 @@ impl<'a> Resolver<'a> {
 
     /// Could reference `r` in `path` refer to a definition whose container is `target`
     /// (`None` for free functions, top-level variables and types)?
-    pub fn may_target(&self, path: &str, r: &Symbol, target: Option<&str>) -> bool {
-        let q = r.qualifier.as_deref();
+    pub fn may_target(&self, path: &str, r: &Sym<'a>, target: Option<&str>) -> bool {
+        let q = r.qualifier;
         match target {
             Some(ty) => match q {
                 Some(q) if q == ty => true,
@@ -100,13 +124,38 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// `targets.iter().any(|t| self.may_target(path, r, *t))`, in constant time however many
+    /// targets there are (a name like `dispose` can have thousands of containers).
+    pub fn may_target_any(&self, path: &str, r: &Sym<'a>, targets: &Targets) -> bool {
+        let any_type = !targets.types.is_empty();
+        match r.qualifier {
+            Some(q) if SELF_WORDS.contains(&q) => self
+                .context_type(path, r.line)
+                .is_some_and(|c| targets.types.contains(c)),
+            Some(q) if SUPER_WORDS.contains(&q) => any_type,
+            Some("") => any_type,
+            Some(q) if targets.types.contains(q) => true,
+            Some(q) => {
+                let known = self.types.contains(q);
+                (any_type && !known && !self.modules.contains(q)) || (targets.free && !known)
+            }
+            None => {
+                targets.free
+                    || (any_type
+                        && self
+                            .context_type(path, r.line)
+                            .is_some_and(|c| targets.types.contains(c)))
+            }
+        }
+    }
+
     /// The container to match references of `def` against: types are matched as free names
     /// (they are used bare, imported, etc.); members by their container.
-    pub fn target_of(def: &Symbol) -> Option<&str> {
-        if is_type_kind(&def.kind) {
+    pub fn target_of<'s>(def: &Sym<'s>) -> Option<&'s str> {
+        if is_type_kind(def.kind) {
             None
         } else {
-            def.container.as_deref()
+            def.container
         }
     }
 }
@@ -125,5 +174,51 @@ mod tests {
         );
         assert_eq!(split_qualified("build"), (None, "build"));
         assert_eq!(split_qualified("::build"), (None, "::build"));
+    }
+
+    /// `may_target_any` is an optimization of checking each target in turn.
+    #[test]
+    fn may_target_any_matches_each_target() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.rs"),
+            "mod m { pub fn run() {} }\nstruct A;\nstruct B;\nimpl A {\n    fn run(&self) {\n        self.run();\n        Self::run();\n        run();\n        m::run();\n        B::run();\n        x.run();\n        f().run();\n        super::run();\n    }\n}\nimpl B {\n    fn run() { run(); A::run(); }\n}\nfn run() {}\nfn main() { run(); A::run(); m::run(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("b.py"),
+            "class C:\n    def run(self):\n        self.run()\n        super().run()\n\ndef run():\n    run()\n    C.run()\n",
+        )
+        .unwrap();
+        let (idx, _) = Index::build(dir.path(), None).unwrap();
+        let r = Resolver::new(&idx);
+        let refs: Vec<_> = idx
+            .named("run")
+            .filter(|(_, s)| s.role == crate::index::Role::Ref)
+            .collect();
+        assert!(refs.len() > 12);
+        let choices: [&[Option<&str>]; 7] = [
+            &[None],
+            &[Some("A")],
+            &[Some("B")],
+            &[Some("C")],
+            &[None, Some("A")],
+            &[Some("A"), Some("B"), Some("C")],
+            &[None, Some("m"), Some("Z")],
+        ];
+        for list in choices {
+            let mut t = Targets::default();
+            list.iter().for_each(|x| t.add(*x));
+            for (p, s) in &refs {
+                let slow = list.iter().any(|x| r.may_target(p, s, *x));
+                assert_eq!(
+                    r.may_target_any(p, s, &t),
+                    slow,
+                    "{list:?} {p}:{} {:?}",
+                    s.line,
+                    s.qualifier
+                );
+            }
+        }
     }
 }
