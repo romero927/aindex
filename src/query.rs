@@ -95,15 +95,16 @@ pub fn annotate(idx: &Index, root: &Path, hits: &mut [Hit]) {
     }
 }
 
-/// Load the index and incrementally refresh it, so queries never see stale results.
-pub fn fresh_index(root: &Path) -> Result<Index> {
+/// Load the index and incrementally refresh it, so queries never see stale results. Also
+/// returns what the refresh had to leave out.
+pub fn fresh_index(root: &Path) -> Result<(Index, index::Problems)> {
     let prev = Index::load(root).ok();
     let had_index = prev.is_some();
     let (idx, stats) = Index::build(root, prev.as_ref())?;
     if stats.changed() || !had_index {
         idx.save(root)?;
     }
-    Ok(idx)
+    Ok((idx, stats.problems))
 }
 
 /// Definitions of `name`, which may be qualified (`Index.build`, `Index::build`).

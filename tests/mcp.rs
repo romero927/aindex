@@ -168,6 +168,35 @@ fn limit_truncates_results() {
     );
 }
 
+/// Files symdex can't index are mentioned once, then again only with empty results.
+#[test]
+fn notes_indexing_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("a.go"),
+        "package a\n\nfunc A() { B() }\n\nfunc B() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("big.js"),
+        "function x() {}\n".repeat(70_000),
+    )
+    .unwrap();
+    let mut s = Server::start(dir.path());
+    let (text, _) = s.call("find_definition", json!({ "name": "A" }));
+    assert!(
+        text.contains("note: not indexed: 1 file over 1024 KiB (big.js)"),
+        "{text}"
+    );
+    let (text, _) = s.call("find_definition", json!({ "name": "A" }));
+    assert!(!text.contains("note:"), "{text}");
+    let (text, _) = s.call("find_symbol", json!({ "name": "A" }));
+    assert!(
+        text.contains("none indexed") && text.contains("big.js"),
+        "{text}"
+    );
+}
+
 #[test]
 fn refuses_outside_a_repository() {
     let dir = tempfile::tempdir().unwrap();

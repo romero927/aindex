@@ -102,7 +102,8 @@ fn main() -> Result<()> {
                     "{}",
                     serde_json::json!({
                         "files": stats.files, "reparsed": stats.reparsed,
-                        "skipped": stats.skipped, "symbols": stats.symbols, "elapsed_ms": stats.elapsed_ms,
+                        "skipped": stats.problems.oversized.len(), "problems": stats.problems,
+                        "symbols": stats.symbols, "elapsed_ms": stats.elapsed_ms,
                     })
                 );
             } else {
@@ -110,35 +111,34 @@ fn main() -> Result<()> {
                     "indexed {} files ({} re-parsed), {} symbols in {} ms",
                     stats.files, stats.reparsed, stats.symbols, stats.elapsed_ms
                 );
-                if stats.skipped > 0 {
-                    println!(
-                        "skipped {} files over {} KiB (likely generated; grep them instead)",
-                        stats.skipped,
-                        index::MAX_FILE_BYTES / 1024
-                    );
+                if let Some(note) = stats.problems.summary() {
+                    println!("{note}");
                 }
             }
         }
         Cmd::Def { name } => {
-            let idx = query::fresh_index(&root)?;
+            let (idx, problems) = query::fresh_index(&root)?;
             let mut hits = query::defs(&idx, &name);
             query::annotate(&idx, &root, &mut hits);
-            print_hits(cli.json, &hits)?;
+            print_hits(cli.json, &hits, &problems)?;
         }
         Cmd::Refs { name } => {
-            let idx = query::fresh_index(&root)?;
+            let (idx, problems) = query::fresh_index(&root)?;
             let mut hits = query::refs(&idx, &name);
             query::annotate(&idx, &root, &mut hits);
-            print_hits(cli.json, &hits)?;
+            print_hits(cli.json, &hits, &problems)?;
         }
         Cmd::Outline { file } => {
-            let idx = query::fresh_index(&root)?;
+            let (idx, problems) = query::fresh_index(&root)?;
             let mut hits = query::outline(&idx, &root, &file)?;
             query::annotate(&idx, &root, &mut hits);
-            print_hits(cli.json, &hits)?;
+            print_hits(cli.json, &hits, &problems)?;
         }
         Cmd::Impact { rev } => {
-            let idx = query::fresh_index(&root)?;
+            let (idx, problems) = query::fresh_index(&root)?;
+            if let Some(note) = problems.summary() {
+                eprintln!("note: {note}");
+            }
             let changed = impact::changed_lines(&root, &rev)?;
             let report = impact::impact(&idx, &changed);
             if cli.json {
@@ -152,12 +152,15 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn print_hits(json: bool, hits: &[query::Hit]) -> Result<()> {
+fn print_hits(json: bool, hits: &[query::Hit], problems: &index::Problems) -> Result<()> {
     if json {
         return print_json(hits);
     }
     if hits.is_empty() {
         eprintln!("no matches in indexed source files (try grep for anything symdex doesn't see)");
+        if let Some(note) = problems.summary() {
+            eprintln!("note: {note}");
+        }
     }
     print!("{}", query::format_hits(hits));
     Ok(())

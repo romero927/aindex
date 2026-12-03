@@ -233,12 +233,92 @@ pub struct Index {
 pub struct BuildStats {
     pub files: usize,
     pub reparsed: usize,
-    /// Files over `MAX_FILE_BYTES`, left out of the index.
-    pub skipped: usize,
+    /// Source files and folders that could not be indexed this time.
+    pub problems: Problems,
     /// Files in the previous index that no longer exist (or are no longer indexable).
     pub removed: usize,
     pub symbols: usize,
     pub elapsed_ms: u128,
+}
+
+/// What a build had to leave out, so callers (and agents) know where the index has gaps.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Problems {
+    /// Source files over `MAX_FILE_BYTES` (usually generated or bundled).
+    pub oversized: Vec<String>,
+    /// Source files that could not be stat-ed or read.
+    pub unreadable: Vec<String>,
+    /// Folders (or other walk errors) that could not be listed; their files are missing.
+    pub unwalkable: Vec<String>,
+}
+
+impl Problems {
+    pub fn is_empty(&self) -> bool {
+        self.oversized.is_empty() && self.unreadable.is_empty() && self.unwalkable.is_empty()
+    }
+
+    fn sort(&mut self) {
+        self.oversized.sort();
+        self.unreadable.sort();
+        self.unwalkable.sort();
+    }
+
+    /// One short paragraph for a person or an agent, or `None` when nothing was left out.
+    pub fn summary(&self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        fn some(list: &[String]) -> String {
+            const SHOWN: usize = 3;
+            let mut s = list
+                .iter()
+                .take(SHOWN)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            if list.len() > SHOWN {
+                s.push_str(&format!(", +{} more", list.len() - SHOWN));
+            }
+            s
+        }
+        fn files(n: usize) -> String {
+            if n == 1 {
+                "1 file".into()
+            } else {
+                format!("{n} files")
+            }
+        }
+        let mut parts = Vec::new();
+        if !self.oversized.is_empty() {
+            parts.push(format!(
+                "{} over {} KiB ({})",
+                files(self.oversized.len()),
+                MAX_FILE_BYTES / 1024,
+                some(&self.oversized)
+            ));
+        }
+        if !self.unreadable.is_empty() {
+            parts.push(format!(
+                "{} unreadable ({})",
+                files(self.unreadable.len()),
+                some(&self.unreadable)
+            ));
+        }
+        if !self.unwalkable.is_empty() {
+            parts.push(format!(
+                "{} that could not be listed ({})",
+                match self.unwalkable.len() {
+                    1 => "1 folder".to_string(),
+                    n => format!("{n} folders"),
+                },
+                some(&self.unwalkable)
+            ));
+        }
+        Some(format!(
+            "not indexed: {}. Symbols in these are invisible to symdex; use grep/Read for them.",
+            parts.join("; ")
+        ))
+    }
 }
 
 impl BuildStats {
@@ -293,14 +373,21 @@ impl Index {
         let empty = BTreeMap::new();
         let prev = previous.map_or(&empty, |i| &i.files);
 
-        let skipped = std::sync::atomic::AtomicUsize::new(0);
+        let problems = std::sync::Mutex::new(Problems::default());
         // Walk in parallel: on large repos stat-ing every file is most of a no-op refresh.
         let found = std::sync::Mutex::new(Vec::new());
         ignore::WalkBuilder::new(root).build_parallel().run(|| {
-            let (found, skipped) = (&found, &skipped);
+            let (found, problems) = (&found, &problems);
             Box::new(move |e| {
-                if let Some(c) = e.ok().and_then(|e| candidate(root, e, skipped)) {
-                    found.lock().unwrap_or_else(|e| e.into_inner()).push(c);
+                match e {
+                    Ok(e) => {
+                        if let Some(c) = candidate(root, e, problems) {
+                            lock(found).push(c);
+                        }
+                    }
+                    Err(err) => {
+                        lock(problems).unwalkable.push(walk_error(root, &err));
+                    }
                 }
                 ignore::WalkState::Continue
             })
@@ -320,7 +407,10 @@ impl Index {
             .map_init(TagsContext::new, |ctx, (rel, path, lang, mtime, size)| {
                 // Unreadable right now: leave it out so the next refresh tries again, rather
                 // than caching "no symbols" under metadata that may never change.
-                let src = fs::read(&path).ok()?;
+                let Ok(src) = fs::read(&path) else {
+                    lock(&problems).unreadable.push(rel.clone());
+                    return None;
+                };
                 let symbols = extract_file(ctx, lang, &src);
                 Some((rel, Arc::new(FileEntry::new(mtime, size, symbols))))
             })
@@ -336,10 +426,12 @@ impl Index {
         files.extend(reparsed);
         let removed = prev.keys().filter(|k| !files.contains_key(*k)).count();
 
+        let mut problems = problems.into_inner().unwrap_or_else(|e| e.into_inner());
+        problems.sort();
         let stats = BuildStats {
             files: files.len(),
             reparsed: reparsed_count,
-            skipped: skipped.into_inner(),
+            problems,
             removed,
             symbols: files.values().map(|f| f.len()).sum(),
             elapsed_ms: start.elapsed().as_millis(),
@@ -371,19 +463,33 @@ impl Index {
 
 type Candidate = (String, PathBuf, &'static Lang, u128, u64);
 
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A walk error as a short message, with paths relative to the root.
+fn walk_error(root: &Path, err: &ignore::Error) -> String {
+    let prefix = format!("{}/", root.display());
+    err.to_string().replace(&prefix, "")
+}
+
 /// A file worth indexing: (relative key, path, language, mtime, size).
 fn candidate(
     root: &Path,
     e: ignore::DirEntry,
-    skipped: &std::sync::atomic::AtomicUsize,
+    problems: &std::sync::Mutex<Problems>,
 ) -> Option<Candidate> {
     if !e.file_type()?.is_file() {
         return None;
     }
     let lang = lang::for_path(e.path())?;
-    let meta = e.metadata().ok()?;
+    let shown = || rel_key(root, e.path()).unwrap_or_else(|| e.path().display().to_string());
+    let Ok(meta) = e.metadata() else {
+        lock(problems).unreadable.push(shown());
+        return None;
+    };
     if meta.len() > MAX_FILE_BYTES {
-        skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        lock(problems).oversized.push(shown());
         return None;
     }
     let mtime = meta
@@ -1099,10 +1205,36 @@ func B() { B() }
         if fs::read(&f).is_ok() {
             return; // running as root
         }
-        let (idx, _) = Index::build(dir.path(), None).unwrap();
+        let (idx, stats) = Index::build(dir.path(), None).unwrap();
+        assert_eq!(stats.problems.unreadable, ["a.go"]);
         fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
-        let (idx, _) = Index::build(dir.path(), Some(&idx)).unwrap();
+        let (idx, stats) = Index::build(dir.path(), Some(&idx)).unwrap();
         assert!(idx.symbols().any(|(_, s)| s.name == "A"));
+        assert!(stats.problems.is_empty());
+    }
+
+    /// A folder that can't be listed is reported, not silently dropped.
+    #[cfg(unix)]
+    #[test]
+    fn unlistable_folders_are_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("locked");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("a.go"), "package a\nfunc A() {}\n").unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::read_dir(&sub).is_ok();
+        let (_, stats) = Index::build(dir.path(), None).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            return; // running as root
+        }
+        assert_eq!(stats.problems.unwalkable.len(), 1, "{:?}", stats.problems);
+        let note = stats.problems.summary().unwrap();
+        assert!(
+            note.contains("locked") && !note.contains(&*dir.path().to_string_lossy()),
+            "{note}"
+        );
     }
 
     /// An index from before the binary format still marks a (non-git) root.
@@ -1125,7 +1257,10 @@ func B() { B() }
         let big = "function b() {}\n".repeat(MAX_FILE_BYTES as usize / 16 + 1);
         fs::write(dir.path().join("bundle.js"), big).unwrap();
         let (idx, stats) = Index::build(dir.path(), None).unwrap();
-        assert_eq!((stats.files, stats.skipped), (1, 1));
+        assert_eq!(stats.files, 1);
+        assert_eq!(stats.problems.oversized, ["bundle.js"]);
+        let note = stats.problems.summary().unwrap();
+        assert!(note.contains("1 file over 1024 KiB (bundle.js)"), "{note}");
         assert!(idx.files.contains_key("small.js"));
     }
 }

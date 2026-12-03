@@ -21,6 +21,9 @@ use serde::Deserialize;
 use crate::index::Index;
 use crate::{impact, query};
 
+/// Every empty-result message contains this, so a note on indexing gaps goes with it.
+const EMPTY_MARK: &str = "none indexed";
+
 /// Empty results say what symdex can't see, so an agent falls back instead of trusting a miss.
 const NO_DEFS: &str = "  none indexed (symdex only sees definitions in supported source files; \
                        try grep for config, generated or vendored code, or other languages)";
@@ -66,6 +69,28 @@ struct Saves {
     lock: Mutex<()>,
     generation: AtomicU64,
     failed: AtomicBool,
+    /// The last save error, shown to the agent until a save succeeds.
+    error: Mutex<Option<String>>,
+}
+
+/// Indexing problems are worth an agent's attention but not on every call: a note goes out
+/// on the first call, whenever it changes, and with any empty or failed result.
+#[derive(Default)]
+struct Notes {
+    last_shown: Mutex<Option<String>>,
+}
+
+impl Notes {
+    fn attach(&self, note: Option<String>, text: &mut String, needed: bool) {
+        let mut last = self.last_shown.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = *last != note;
+        if let Some(n) = &note
+            && (changed || needed)
+        {
+            text.push_str(&format!("\nnote: {n}\n"));
+        }
+        *last = note;
+    }
 }
 
 #[derive(Clone)]
@@ -77,6 +102,7 @@ pub struct Symdex {
     /// serializes refreshes.
     index: Arc<Mutex<Option<Arc<Index>>>>,
     saves: Arc<Saves>,
+    notes: Arc<Notes>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -87,6 +113,7 @@ impl Symdex {
             enabled,
             index: Arc::default(),
             saves: Arc::default(),
+            notes: Arc::default(),
             tool_router: Self::tool_router(),
         }
     }
@@ -107,26 +134,36 @@ impl Symdex {
         let index = self.index.clone();
         let saves = self.saves.clone();
         let res = tokio::task::spawn_blocking(move || {
-            let idx = refresh(&root, &index, &saves)?;
-            f(&root, &idx)
+            let (idx, note) = refresh(&root, &index, &saves)?;
+            Ok::<_, anyhow::Error>((f(&root, &idx), note))
         })
         .await
         .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
         Ok(match res {
-            Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+            Ok((Ok(mut text), note)) => {
+                let empty = text.contains(EMPTY_MARK);
+                self.notes.attach(note, &mut text, empty);
+                CallToolResult::success(vec![ContentBlock::text(text)])
+            }
+            Ok((Err(e), note)) => {
+                let mut text = format!("{e:#}\n");
+                self.notes.attach(note, &mut text, true);
+                CallToolResult::error(vec![ContentBlock::text(text)])
+            }
             Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))]),
         })
     }
 }
 
 /// Bring the in-memory index up to date (loading it from disk on the first call) and
-/// persist it in the background when it changed.
+/// persist it in the background when it changed. Also returns a note on anything the
+/// index is missing, for the agent.
 fn refresh(
     root: &Path,
     index: &Mutex<Option<Arc<Index>>>,
     saves: &Arc<Saves>,
-) -> Result<Arc<Index>> {
+) -> Result<(Arc<Index>, Option<String>)> {
     let mut slot = index.lock().unwrap_or_else(|e| e.into_inner());
     let prev = match slot.take() {
         Some(idx) => Some(idx),
@@ -141,15 +178,27 @@ fn refresh(
         let (saves, snapshot, root) = (saves.clone(), idx.clone(), root.to_path_buf());
         std::thread::spawn(move || {
             let _guard = saves.lock.lock().unwrap_or_else(|e| e.into_inner());
-            if saves.generation.load(Ordering::SeqCst) == generation
-                && let Err(e) = snapshot.save(&root)
-            {
-                eprintln!("symdex: could not save the index (will retry): {e:#}");
-                saves.failed.store(true, Ordering::SeqCst);
+            if saves.generation.load(Ordering::SeqCst) == generation {
+                let mut error = saves.error.lock().unwrap_or_else(|e| e.into_inner());
+                match snapshot.save(&root) {
+                    Ok(()) => *error = None,
+                    Err(e) => {
+                        eprintln!("symdex: could not save the index (will retry): {e:#}");
+                        *error = Some(format!("{e:#}"));
+                        saves.failed.store(true, Ordering::SeqCst);
+                    }
+                }
             }
         });
     }
-    Ok(idx)
+    let mut notes: Vec<String> = stats.problems.summary().into_iter().collect();
+    if let Some(e) = &*saves.error.lock().unwrap_or_else(|e| e.into_inner()) {
+        notes.push(format!(
+            "the index could not be saved to .symdex/ ({e}); answers are still current, \
+             but each new session re-indexes from scratch"
+        ));
+    }
+    Ok((idx, (!notes.is_empty()).then(|| notes.join("\nnote: "))))
 }
 
 /// Format at most `limit` hits, annotating only those that are shown.

@@ -168,6 +168,12 @@ symdex is a fast first look, not the final word. Agents should treat it the way 
 
 When a result is empty, looks incomplete, or has to be exhaustive (a rename, deleting "unused" code, a security fix), confirm with grep or an LSP. The MCP server tells agents this in its instructions, and empty results say what symdex can't see rather than just "none".
 
+symdex also says when the index itself has gaps: files over 1 MiB, files it couldn't read, folders it couldn't list, or an index it couldn't save. `symdex index` prints them, CLI queries print them with an empty result, and the MCP server adds a `note:` to its first answer, whenever the gaps change, and to every empty or failed result:
+
+```
+note: not indexed: 1 file over 1024 KiB (big.js); 1 folder that could not be listed (locked: Permission denied (os error 13)). Symbols in these are invisible to symdex; use grep/Read for them.
+```
+
 ## Pairing with an LSP
 
 symdex answers "where is this name" in one cheap call across a whole repo; a language server answers type-aware questions (go to definition of *this* call, find references, rename, diagnostics) but is slower to start and works one position at a time. They complement each other: use symdex to find the place, an LSP to be sure.
