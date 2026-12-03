@@ -5,7 +5,7 @@
 //! `Index::build`, and `self.build()` inside `impl Wrap` is not either. References it cannot
 //! decide (`x.build()` on a local variable) are kept.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::index::{Index, Sym, is_type_kind};
 
@@ -57,15 +57,28 @@ pub struct Resolver<'a> {
     types: HashSet<&'a str>,
     /// Names of every module/namespace/package definition.
     modules: HashSet<&'a str>,
+    /// Unexported Go types (`type validation struct`), by the directories (packages) that
+    /// define them. They are invisible elsewhere, where the same word is usually a package
+    /// name: `validation.ValidatePodSpec()`.
+    go_private: HashMap<&'a str, HashSet<&'a str>>,
+}
+
+/// The directory part of an index path, which for Go is the package.
+fn dir_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
 impl<'a> Resolver<'a> {
     pub fn new(idx: &'a Index) -> Self {
         let mut types = HashSet::new();
         let mut modules = HashSet::new();
-        for f in idx.files.values() {
+        let mut go_private: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for (path, f) in &idx.files {
+            let go = path.ends_with(".go");
             for s in f.definitions() {
-                if is_type_kind(s.kind) {
+                if go && is_type_kind(s.kind) && s.name.starts_with(|c: char| c.is_lowercase()) {
+                    go_private.entry(s.name).or_default().insert(dir_of(path));
+                } else if is_type_kind(s.kind) {
                     types.insert(s.name);
                 } else if matches!(s.kind, "module" | "namespace" | "package") {
                     modules.insert(s.name);
@@ -76,7 +89,17 @@ impl<'a> Resolver<'a> {
             idx,
             types,
             modules,
+            go_private,
         }
+    }
+
+    /// Whether `q`, used as a qualifier in `path`, names a type visible there.
+    fn is_type(&self, path: &str, q: &str) -> bool {
+        self.types.contains(q)
+            || self
+                .go_private
+                .get(q)
+                .is_some_and(|dirs| !path.ends_with(".go") || dirs.contains(dir_of(path)))
     }
 
     /// The type that code at `line` of `path` belongs to, if any.
@@ -108,7 +131,7 @@ impl<'a> Resolver<'a> {
                 // `a().b()`, `x[0].b()`: unknown receiver type.
                 Some("") => true,
                 // `Other::b()` / `ns::b()`: a different type or module.
-                Some(q) if self.types.contains(q) || self.modules.contains(q) => false,
+                Some(q) if self.is_type(path, q) || self.modules.contains(q) => false,
                 // `var.b()`: a variable of unknown type.
                 Some(_) => true,
                 // Bare `b()`: only a method call when inside the same type (Java, C#, C++).
@@ -119,7 +142,7 @@ impl<'a> Resolver<'a> {
                 Some(q) if SELF_WORDS.contains(&q) || SUPER_WORDS.contains(&q) => false,
                 Some("") => false,
                 // `SomeType::f()` is an associated function, not our free function.
-                Some(q) => !self.types.contains(q),
+                Some(q) => !self.is_type(path, q),
             },
         }
     }
@@ -137,7 +160,7 @@ impl<'a> Resolver<'a> {
             Some(q) if SUPER_WORDS.contains(&q) => any_type,
             Some("") => any_type,
             Some(q) => {
-                let known = self.types.contains(q);
+                let known = self.is_type(path, q);
                 (any_type && !known && !self.modules.contains(q)) || (targets.free && !known)
             }
             None => {
@@ -178,6 +201,48 @@ mod tests {
     }
 
     /// `may_target_any` is an optimization of checking each target in turn.
+    /// kubernetes: `type validation struct` in one package hid every
+    /// `validation.ValidatePodSpec()` call made through the `validation` package elsewhere.
+    #[test]
+    fn go_package_qualifier_is_not_an_unexported_type_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        for d in ["validation", "celtest", "api"] {
+            std::fs::create_dir(dir.path().join(d)).unwrap();
+        }
+        std::fs::write(
+            dir.path().join("validation/v.go"),
+            "package validation\nfunc ValidatePodSpec() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("celtest/e.go"),
+            "package celtest\ntype validation struct{}\nfunc (validation) ValidatePodSpec() {}\nfunc f() { validation.ValidatePodSpec(validation{}) }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("api/t.go"),
+            "package api\nfunc t() { validation.ValidatePodSpec() }\n",
+        )
+        .unwrap();
+        let (idx, _) = Index::build(dir.path(), None).unwrap();
+        let r = Resolver::new(&idx);
+        let at = |p: &str| {
+            idx.named("ValidatePodSpec")
+                .filter(|(f, s)| *f == p && s.role == crate::index::Role::Ref)
+                .map(|(f, s)| {
+                    (
+                        r.may_target(f, &s, None),
+                        r.may_target(f, &s, Some("validation")),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        // Elsewhere it is the package: the free function, not the private type's method.
+        assert_eq!(at("api/t.go"), [(true, true)]);
+        // In the type's own package it is the type.
+        assert_eq!(at("celtest/e.go"), [(false, true)]);
+    }
+
     #[test]
     fn may_target_any_matches_each_target() {
         let dir = tempfile::tempdir().unwrap();
