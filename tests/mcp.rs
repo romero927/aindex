@@ -1,0 +1,151 @@
+//! Drives `symdex serve` over stdio with raw JSON-RPC, the way an MCP client would.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use serde_json::{Value, json};
+
+struct Server {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl Server {
+    fn start(root: &std::path::Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_symdex"))
+            .args(["serve", "--root"])
+            .arg(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn symdex serve");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut s = Server {
+            child,
+            stdin,
+            stdout,
+            next_id: 1,
+        };
+        let init = s.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0" }
+            }),
+        );
+        assert_eq!(init["serverInfo"]["name"], "symdex");
+        s.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        s
+    }
+
+    fn send(&mut self, msg: Value) {
+        writeln!(self.stdin, "{msg}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        loop {
+            let mut line = String::new();
+            assert!(
+                self.stdout.read_line(&mut line).unwrap() > 0,
+                "server closed stdout"
+            );
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["id"] == id {
+                assert!(msg.get("error").is_none(), "{msg}");
+                return msg["result"].clone();
+            }
+        }
+    }
+
+    /// Call a tool; returns (text, is_error).
+    fn call(&mut self, tool: &str, args: Value) -> (String, bool) {
+        let r = self.request("tools/call", json!({ "name": tool, "arguments": args }));
+        let text = r["content"][0]["text"].as_str().unwrap().to_string();
+        (text, r["isError"] == true)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn tools_answer_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("lib.go"),
+        "package lib\n\nfunc Parse() int { return 1 }\n\nfunc Use() int { return Parse() }\n",
+    )
+    .unwrap();
+    let mut s = Server::start(dir.path());
+
+    let tools = s.request("tools/list", json!({}));
+    let mut names: Vec<_> = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "diff_impact",
+            "file_outline",
+            "find_definition",
+            "find_references"
+        ]
+    );
+
+    let (text, err) = s.call("find_definition", json!({ "name": "Parse" }));
+    assert!(!err);
+    assert_eq!(text.trim(), "lib.go:3:6  function  Parse");
+
+    let (text, _) = s.call("find_references", json!({ "name": "Parse" }));
+    assert!(text.contains("lib.go:5:"), "{text}");
+
+    let (text, _) = s.call("file_outline", json!({ "path": "lib.go" }));
+    assert_eq!(text.lines().count(), 2, "{text}");
+
+    let (text, err) = s.call("file_outline", json!({ "path": "missing.go" }));
+    assert!(err && text.contains("not indexed"), "{text}");
+
+    // Edits made while the server runs are picked up on the next call.
+    fs::write(
+        dir.path().join("new.go"),
+        "package lib\n\nfunc Fresh() {}\n",
+    )
+    .unwrap();
+    let (text, _) = s.call("find_definition", json!({ "name": "Fresh" }));
+    assert!(text.contains("new.go:3:6"), "{text}");
+}
+
+#[test]
+fn limit_truncates_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls: String = (0..5).map(|_| "\tF()\n").collect();
+    fs::write(
+        dir.path().join("a.go"),
+        format!("package a\n\nfunc F() {{}}\n\nfunc G() {{\n{calls}}}\n"),
+    )
+    .unwrap();
+    let mut s = Server::start(dir.path());
+    let (text, _) = s.call("find_references", json!({ "name": "F", "limit": 2 }));
+    assert_eq!(text.lines().count(), 3, "{text}");
+    assert!(
+        text.ends_with("... 3 more (raise `limit` to see them)\n"),
+        "{text}"
+    );
+}

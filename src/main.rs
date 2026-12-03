@@ -1,14 +1,16 @@
 mod impact;
 mod index;
 mod lang;
+mod mcp;
+mod query;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
-use index::{Index, Role};
+use index::Index;
 
 /// Fast, tree-sitter based symbol index: definitions, references and diff impact.
 #[derive(Parser)]
@@ -43,15 +45,8 @@ enum Cmd {
         #[arg(default_value = "HEAD")]
         rev: String,
     },
-}
-
-#[derive(Serialize)]
-struct Hit<'a> {
-    path: &'a str,
-    line: usize,
-    col: usize,
-    kind: &'a str,
-    name: &'a str,
+    /// Run as an MCP server over stdio, exposing the queries above as tools.
+    Serve,
 }
 
 fn main() -> Result<()> {
@@ -88,108 +83,44 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Def { name } => {
-            let idx = fresh_index(&root)?;
-            print_hits(
-                cli.json,
-                hits(&idx, |s| s.role == Role::Def && s.name == name),
-            );
+            let idx = query::fresh_index(&root)?;
+            print_hits(cli.json, &query::defs(&idx, &name))?;
         }
         Cmd::Refs { name } => {
-            let idx = fresh_index(&root)?;
-            print_hits(
-                cli.json,
-                hits(&idx, |s| s.role == Role::Ref && s.name == name),
-            );
+            let idx = query::fresh_index(&root)?;
+            print_hits(cli.json, &query::refs(&idx, &name))?;
         }
         Cmd::Outline { file } => {
-            let idx = fresh_index(&root)?;
-            let abs = std::path::absolute(&file)?;
-            let key = index::rel_key(&root, &abs).context("file is outside --root")?;
-            let entry = idx
-                .files
-                .get(&key)
-                .with_context(|| format!("{key} is not indexed"))?;
-            let defs = entry
-                .symbols
-                .iter()
-                .filter(|s| s.role == Role::Def)
-                .map(|s| Hit {
-                    path: &key,
-                    line: s.line,
-                    col: s.col,
-                    kind: &s.kind,
-                    name: &s.name,
-                })
-                .collect();
-            print_hits(cli.json, defs);
+            let idx = query::fresh_index(&root)?;
+            print_hits(cli.json, &query::outline(&idx, &root, &file)?)?;
         }
         Cmd::Impact { rev } => {
-            let idx = fresh_index(&root)?;
+            let idx = query::fresh_index(&root)?;
             let changed = impact::changed_lines(&root, &rev)?;
             let report = impact::impact(&idx, &changed);
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else if report.is_empty() {
-                println!("no indexed definitions changed since {rev}");
+                print_json(&report)?;
             } else {
-                for d in &report {
-                    let untouched = d.callers.iter().filter(|c| !c.changed).count();
-                    println!(
-                        "{}:{}  {} {}  ({} refs, {} not in diff)",
-                        d.path,
-                        d.line,
-                        d.kind,
-                        d.name,
-                        d.callers.len(),
-                        untouched
-                    );
-                    for c in &d.callers {
-                        let within = c.within.as_deref().unwrap_or("<top level>");
-                        let mark = if c.changed { " (changed)" } else { "" };
-                        println!("    {}:{}  in {within}{mark}", c.path, c.line);
-                    }
-                }
+                print!("{}", query::format_impact(&report, &rev));
             }
         }
+        Cmd::Serve => mcp::serve(root)?,
     }
     Ok(())
 }
 
-/// Load the index and incrementally refresh it, so queries never see stale results.
-fn fresh_index(root: &Path) -> Result<Index> {
-    let prev = Index::load(root).ok();
-    let (idx, stats) = Index::build(root, prev)?;
-    if stats.reparsed > 0 || !Index::path(root).exists() {
-        idx.save(root)?;
-    }
-    Ok(idx)
-}
-
-fn hits<'a>(idx: &'a Index, pred: impl Fn(&index::Symbol) -> bool) -> Vec<Hit<'a>> {
-    idx.symbols()
-        .filter(|(_, s)| pred(s))
-        .map(|(path, s)| Hit {
-            path,
-            line: s.line,
-            col: s.col,
-            kind: &s.kind,
-            name: &s.name,
-        })
-        .collect()
-}
-
-fn print_hits(json: bool, hits: Vec<Hit>) {
+fn print_hits(json: bool, hits: &[query::Hit]) -> Result<()> {
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&hits).expect("serializable")
-        );
-        return;
+        return print_json(hits);
     }
     if hits.is_empty() {
         eprintln!("no matches");
     }
-    for h in hits {
-        println!("{}:{}:{}  {}  {}", h.path, h.line, h.col, h.kind, h.name);
-    }
+    print!("{}", query::format_hits(hits));
+    Ok(())
+}
+
+fn print_json<T: Serialize + ?Sized>(value: &T) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
 }
