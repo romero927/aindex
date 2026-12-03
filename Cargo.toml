@@ -1,0 +1,33 @@
+[package]
+name = "symdex"
+version = "0.1.0"
+edition = "2024"
+description = "Fast tree-sitter symbol index: definitions, references and git-diff impact"
+license = "MIT"
+repository = "https://github.com/romero927/symdex"
+keywords = ["tree-sitter", "code-search", "index", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+ignore = "0.4.35"
+rayon = "1.12.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tree-sitter = "0.27"
+tree-sitter-go = "0.25.0"
+tree-sitter-rust = "0.24.2"
+tree-sitter-tags = "0.27"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"
+
+[dev-dependencies]
+serde_json = "1.0.154"
+tempfile = "3.27.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
