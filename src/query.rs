@@ -808,7 +808,8 @@ pub fn format_impact(report: &[Impacted], rev: &str) -> String {
         for c in &d.callers {
             let within = c.within.as_deref().unwrap_or("<top level>");
             let mark = if c.changed { " (changed)" } else { "" };
-            let _ = writeln!(out, "    {}:{}  in {within}{mark}", c.path, c.line);
+            let unsure = if c.resolved { "" } else { "?" };
+            let _ = writeln!(out, "    {}:{}{unsure}  in {within}{mark}", c.path, c.line);
         }
     }
     out

@@ -92,6 +92,9 @@ pub struct FileArgs {
 pub struct ImpactArgs {
     /// Git revision to diff the working tree against (default `HEAD`).
     rev: Option<String>,
+    /// When the root is a folder of git repos: diff only this one (a path under the root).
+    /// By default every repo under it is diffed.
+    repo: Option<String>,
 }
 
 /// Saves run in the background; each carries a generation so an older snapshot never
@@ -682,7 +685,7 @@ impl Aindex {
     }
 
     #[tool(
-        description = "List definitions changed in the working tree since a git revision (default HEAD), each with every reference to it, the definition that reference sits in, and whether the diff also changed it. Use it to find callers that may need updating after an edit.",
+        description = "List definitions changed in the working tree since a git revision (default HEAD), each with every reference to it, the definition that reference sits in, and whether the diff also changed it. A `?` after a reference's line means its receiver's type is unknown, so it may not call this definition. When the root is a folder of git repos, every repo in it is diffed (or only `repo`). Use it to find callers that may need updating after an edit.",
         annotations(
             title = "Diff impact",
             read_only_hint = true,
@@ -697,8 +700,12 @@ impl Aindex {
     ) -> Result<CallToolResult, McpError> {
         self.with_index(move |root, idx| {
             let rev = args.rev.as_deref().unwrap_or("HEAD");
-            let changed = impact::changed_lines(root, rev)?;
-            Ok(query::format_impact(&impact::impact(idx, &changed), rev))
+            let (changed, notes) = impact::workspace_changes(root, rev, args.repo.as_deref())?;
+            let mut out = query::format_impact(&impact::impact(idx, &changed), rev);
+            for n in notes {
+                out.push_str(&format!("note: {n}\n"));
+            }
+            Ok(out)
         })
         .await
     }

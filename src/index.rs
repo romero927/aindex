@@ -13,19 +13,24 @@ use tree_sitter_tags::TagsContext;
 
 use crate::lang::{self, Lang};
 
-const INDEX_VERSION: u32 = 3;
+const INDEX_VERSION: u32 = 4;
 pub const INDEX_DIR: &str = ".aindex";
 
-/// The files git would see: `.gitignore` is respected, but hidden files and folders
-/// (`.github/`, `.eslint-plugin-local/`) and ripgrep's own `.ignore` files are not, unlike
-/// ripgrep's defaults. Only `.git` and aindex's own folders are skipped.
+/// The files git would see, less what `.ignore` files leave out: `.gitignore` and `.ignore`
+/// are respected inside a git repo or not (a root that is a folder of repos can leave out its
+/// scratch folders), as ripgrep and fd do. Hidden files and folders (`.github/`,
+/// `.eslint-plugin-local/`) are not skipped, unlike ripgrep's defaults: only `.git` and
+/// aindex's own folders are.
 pub fn walker(root: &Path) -> ignore::WalkBuilder {
     let mut w = ignore::WalkBuilder::new(root);
-    w.hidden(false).ignore(false).filter_entry(|e| {
-        let n = e.file_name();
-        !(e.file_type().is_some_and(|t| t.is_dir())
-            && (n == ".git" || n == INDEX_DIR || n == LEGACY_DIR))
-    });
+    w.hidden(false)
+        .ignore(true)
+        .require_git(false)
+        .filter_entry(|e| {
+            let n = e.file_name();
+            !(e.file_type().is_some_and(|t| t.is_dir())
+                && (n == ".git" || n == INDEX_DIR || n == LEGACY_DIR))
+        });
     w
 }
 /// Where the index lived before the project was renamed from symdex.
@@ -63,6 +68,10 @@ pub struct Symbol {
     /// 1-based line range of the whole tagged node (e.g. the full function body).
     pub start_line: usize,
     pub end_line: usize,
+    /// 0-based byte columns where the node starts on `start_line` and ends (exclusive) on
+    /// `end_line`, so `impact` can tell apart definitions that share a line.
+    pub start_col: usize,
+    pub end_col: usize,
     /// Definitions: the class/type/impl this belongs to, e.g. `Index` for `fn build` in
     /// `impl Index`.
     pub container: Option<String>,
@@ -81,6 +90,8 @@ pub struct Sym<'a> {
     pub col: usize,
     pub start_line: usize,
     pub end_line: usize,
+    pub start_col: usize,
+    pub end_col: usize,
     pub container: Option<&'a str>,
     pub qualifier: Option<&'a str>,
 }
@@ -98,9 +109,11 @@ struct Packed {
     col: u32,
     start_line: u32,
     end_line: u32,
+    start_col: u32,
+    end_col: u32,
     role: u8,
 }
-const PACKED_BYTES: usize = 33;
+const PACKED_BYTES: usize = 41;
 
 /// One file's symbols. Every name, kind, container and qualifier is stored once in a sorted
 /// string table, so a lookup by name can skip the file with one binary search.
@@ -150,6 +163,8 @@ impl FileEntry {
                 col: s.col as u32,
                 start_line: s.start_line as u32,
                 end_line: s.end_line as u32,
+                start_col: s.start_col as u32,
+                end_col: s.end_col as u32,
                 role: s.role as u8,
             })
             .collect();
@@ -194,6 +209,8 @@ impl FileEntry {
             col: p.col as usize,
             start_line: p.start_line as usize,
             end_line: p.end_line as usize,
+            start_col: p.start_col as usize,
+            end_col: p.end_col as usize,
             container: opt(p.container),
             qualifier: opt(p.qualifier),
         }
@@ -534,6 +551,7 @@ pub(crate) fn extract(ctx: &mut TagsContext, lang: &Lang, src: &[u8]) -> Vec<Sym
     };
     let line_starts = line_starts(src);
     let line_of = |byte: usize| line_starts.partition_point(|&s| s <= byte); // 1-based
+    let col_of = |byte: usize, line: usize| byte - line_starts[line - 1];
     let mut syms: Vec<Symbol> = Vec::new();
     for t in tags.filter_map(|t| t.ok()) {
         if t.range.start == usize::MAX {
@@ -576,6 +594,8 @@ pub(crate) fn extract(ctx: &mut TagsContext, lang: &Lang, src: &[u8]) -> Vec<Sym
                 col: t.span.start.column + 1,
                 start_line: start,
                 end_line: end,
+                start_col: col_of(t.name_range.start, start),
+                end_col: col_of(t.name_range.end, end),
                 container: None,
                 qualifier: None,
             });
@@ -593,6 +613,11 @@ pub(crate) fn extract(ctx: &mut TagsContext, lang: &Lang, src: &[u8]) -> Vec<Sym
             col: t.span.start.column + 1,
             start_line: line_of(t.range.start),
             end_line: line_of(t.range.end.saturating_sub(1).max(t.range.start)),
+            start_col: col_of(t.range.start, line_of(t.range.start)),
+            end_col: col_of(
+                t.range.end.max(t.range.start),
+                line_of(t.range.end.saturating_sub(1).max(t.range.start)),
+            ),
             container: None,
             // The qualifier for defs (e.g. C++ `Widget::helper`) seeds the container below.
             // A destructured name's receiver is on the other side of `=`: unknown.
@@ -904,6 +929,8 @@ mod codec {
                     p.col,
                     p.start_line,
                     p.end_line,
+                    p.start_col,
+                    p.end_col,
                 ] {
                     out.extend_from_slice(&v.to_le_bytes());
                 }
@@ -987,7 +1014,9 @@ mod codec {
                     col: v(5),
                     start_line: v(6),
                     end_line: v(7),
-                    role: c[32],
+                    start_col: v(8),
+                    end_col: v(9),
+                    role: c[40],
                 };
                 let ok = |id: u32| id < n_strings;
                 let opt = |id: u32| id == NONE || id < n_strings;

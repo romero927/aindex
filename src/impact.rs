@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::index::{Index, Role, Sym};
 use crate::query::qualified;
-use crate::resolve::Resolver;
+use crate::resolve::{Resolver, Targets};
 
 #[derive(Debug, Serialize)]
 pub struct Caller {
@@ -19,6 +19,9 @@ pub struct Caller {
     pub within: Option<String>,
     /// Whether the diff also touched this line.
     pub changed: bool,
+    /// False when the reference was kept only because its receiver's type is unknown
+    /// (`x.error()` for a method on an object literal): shown with a `?`.
+    pub resolved: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -32,8 +35,46 @@ pub struct Impacted {
     pub callers: Vec<Caller>,
 }
 
-/// Changed line numbers (in the working-tree version) per file, from `git diff -U0 <rev>`.
-pub fn changed_lines(root: &Path, rev: &str) -> Result<BTreeMap<String, BTreeSet<usize>>> {
+/// What a diff changed in one file (working-tree line numbers).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct FileChanges {
+    pub lines: BTreeSet<usize>,
+    /// For a line that replaced exactly one old line, the byte range `[a, b)` of it that
+    /// differs (empty for a pure deletion inside the line). Lines without an entry changed
+    /// whole.
+    pub cols: BTreeMap<usize, (usize, usize)>,
+}
+
+impl FileChanges {
+    /// Whether the diff touched the definition's own span, not just a line it shares.
+    pub fn touches(&self, def: &Sym) -> bool {
+        self.lines.range(def.start_line..=def.end_line).any(|&l| {
+            let Some(&(a, b)) = self.cols.get(&l) else {
+                return true;
+            };
+            let lo = if l == def.start_line {
+                def.start_col
+            } else {
+                0
+            };
+            let hi = if l == def.end_line {
+                def.end_col
+            } else {
+                usize::MAX
+            };
+            if a == b {
+                lo <= a && a <= hi
+            } else {
+                a < hi && lo < b
+            }
+        })
+    }
+}
+
+pub type Changes = BTreeMap<String, FileChanges>;
+
+/// What changed per file since `rev`, from `git diff -U0 <rev>` run in `root`.
+pub fn changed_lines(root: &Path, rev: &str) -> Result<Changes> {
     let out = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -49,37 +90,192 @@ pub fn changed_lines(root: &Path, rev: &str) -> Result<BTreeMap<String, BTreeSet
         .output()
         .context("failed to run git")?;
     if !out.status.success() {
-        bail!(
-            "git diff failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        // Not a repo: git prints its whole `--no-index` usage text. Keep the first line.
+        let first = err
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        bail!("git diff failed in {}: {first}", root.display());
     }
     Ok(parse_diff(&String::from_utf8_lossy(&out.stdout)))
 }
 
-fn parse_diff(diff: &str) -> BTreeMap<String, BTreeSet<usize>> {
-    let mut map: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+/// Whether `dir` is inside a git work tree.
+fn in_git_repo(dir: &Path) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Git repos under `dir` (not descending into one once found), as paths relative to `dir`.
+fn find_repos(dir: &Path, rel: &str, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs: Vec<_> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .collect();
+    subdirs.sort_by_key(|e| e.file_name());
+    for e in subdirs {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || name == "node_modules" {
+            continue;
+        }
+        let sub = if rel.is_empty() {
+            name.to_string()
+        } else {
+            format!("{rel}/{name}")
+        };
+        if e.path().join(".git").exists() {
+            out.push(sub);
+        } else {
+            find_repos(&e.path(), &sub, out);
+        }
+    }
+}
+
+/// [`changed_lines`] for `root`, which may be a folder of git repos rather than one: then each
+/// repo under it (or only `repo`, a path relative to `root`) is diffed and its paths prefixed
+/// with the repo's folder. Also returns notes on repos that could not be diffed.
+pub fn workspace_changes(
+    root: &Path,
+    rev: &str,
+    repo: Option<&str>,
+) -> Result<(Changes, Vec<String>)> {
+    let prefixed = |rel: &str| -> Result<Changes> {
+        let dir = if rel.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(rel)
+        };
+        let changes = changed_lines(&dir, rev)?;
+        Ok(if rel.is_empty() {
+            changes
+        } else {
+            changes
+                .into_iter()
+                .map(|(p, c)| (format!("{rel}/{p}"), c))
+                .collect()
+        })
+    };
+    if let Some(repo) = repo {
+        let rel = repo.trim_start_matches("./").trim_end_matches('/');
+        if !root.join(rel).is_dir() {
+            bail!("no folder {rel} under {}", root.display());
+        }
+        return Ok((prefixed(if rel == "." { "" } else { rel })?, Vec::new()));
+    }
+    if in_git_repo(root) {
+        return Ok((changed_lines(root, rev)?, Vec::new()));
+    }
+    let mut repos = Vec::new();
+    find_repos(root, "", &mut repos);
+    if repos.is_empty() {
+        bail!("{} is not a git repository and holds none", root.display());
+    }
+    let (mut all, mut notes) = (Changes::new(), Vec::new());
+    for rel in &repos {
+        match prefixed(rel) {
+            Ok(c) => all.extend(c),
+            Err(e) => notes.push(format!("skipped {rel}: {e}")),
+        }
+    }
+    if notes.len() == repos.len() {
+        bail!(
+            "no repo under {} could be diffed:\n{}",
+            root.display(),
+            notes.join("\n")
+        );
+    }
+    Ok((all, notes))
+}
+
+/// The byte range of `new` that differs from `old`, after their common prefix and suffix.
+fn changed_span(old: &str, new: &str) -> (usize, usize) {
+    let (o, n) = (old.as_bytes(), new.as_bytes());
+    let pre = o.iter().zip(n).take_while(|(a, b)| a == b).count();
+    let max_suf = o.len().min(n.len()) - pre;
+    let suf = o
+        .iter()
+        .rev()
+        .zip(n.iter().rev())
+        .take(max_suf)
+        .take_while(|(a, b)| a == b)
+        .count();
+    (pre, n.len() - suf)
+}
+
+fn parse_diff(diff: &str) -> Changes {
+    let mut map = Changes::new();
     let mut current: Option<String> = None;
     let mut prev = "";
+    // Lines still to read in the current hunk: removed, added; and its new start line.
+    let (mut old_left, mut new_left, mut new_start) = (0usize, 0usize, 0usize);
+    let mut old: Vec<&str> = Vec::new();
+    let mut new: Vec<&str> = Vec::new();
+    let flush = |map: &mut Changes,
+                 path: &Option<String>,
+                 old: &mut Vec<&str>,
+                 new: &mut Vec<&str>,
+                 start: usize| {
+        if let Some(path) = path
+            && old.len() == new.len()
+        {
+            let f = map.entry(path.clone()).or_default();
+            for (i, (o, n)) in old.iter().zip(new.iter()).enumerate() {
+                f.cols.insert(start + i, changed_span(o, n));
+            }
+        }
+        old.clear();
+        new.clear();
+    };
     for line in diff.lines() {
+        if old_left + new_left > 0 {
+            if let Some(l) = line.strip_prefix('-').filter(|_| old_left > 0) {
+                old.push(l);
+                old_left -= 1;
+            } else if let Some(l) = line.strip_prefix('+').filter(|_| new_left > 0) {
+                new.push(l);
+                new_left -= 1;
+            }
+            // `\ No newline at end of file` and anything unexpected: skip.
+            if old_left + new_left == 0 {
+                flush(&mut map, &current, &mut old, &mut new, new_start);
+            }
+            prev = line;
+            continue;
+        }
         let after_old_header = std::mem::replace(&mut prev, line).starts_with("--- ");
-        // A `+++` header always follows `---`; an added line `++ x` also starts with `+++ `.
         if let Some(p) = line.strip_prefix("+++ ").filter(|_| after_old_header) {
             current = p.strip_prefix("b/").map(str::to_string); // None for /dev/null (deleted file)
-        } else if let (Some(hunk), Some(path)) = (line.strip_prefix("@@ "), &current) {
-            // "@@ -a,b +c,d @@" — we want the "+c,d" part.
-            let Some(new) = hunk.split_whitespace().find(|t| t.starts_with('+')) else {
-                continue;
+        } else if let Some(hunk) = line.strip_prefix("@@ ") {
+            // "@@ -a,b +c,d @@"
+            let range = |sign: char| -> (usize, usize) {
+                let Some(t) = hunk.split_whitespace().find(|t| t.starts_with(sign)) else {
+                    return (0, 0);
+                };
+                let mut parts = t[1..].split(',');
+                let start = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let count = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+                (start, count)
             };
-            let mut parts = new[1..].split(',');
-            let start: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            let count: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
-            let lines = map.entry(path.clone()).or_default();
-            if count == 0 {
-                // Pure deletion: mark the line it was removed after (git reports start = line before).
-                lines.insert(start.max(1));
-            } else {
-                lines.extend(start..start + count);
+            let ((_, old_count), (start, count)) = (range('-'), range('+'));
+            (old_left, new_left, new_start) = (old_count, count, start);
+            if let Some(path) = &current {
+                let lines = &mut map.entry(path.clone()).or_default().lines;
+                if count == 0 {
+                    // Pure deletion: mark the line it was removed after (git reports start = line before).
+                    lines.insert(start.max(1));
+                } else {
+                    lines.extend(start..start + count);
+                }
             }
         }
     }
@@ -95,18 +291,23 @@ pub fn enclosing_def<'a>(idx: &'a Index, path: &str, line: usize) -> Option<Sym<
         .min_by_key(|s| s.end_line - s.start_line)
 }
 
-pub fn impact(idx: &Index, changed: &BTreeMap<String, BTreeSet<usize>>) -> Vec<Impacted> {
+pub fn impact(idx: &Index, changed: &Changes) -> Vec<Impacted> {
     let resolver = Resolver::new(idx);
     let mut result = Vec::new();
-    for (path, lines) in changed {
+    for (path, changes) in changed {
         let Some(file) = idx.files.get(path) else {
             continue;
         };
         for def in file.symbols().filter(|s| s.role == Role::Def) {
-            if !lines.range(def.start_line..=def.end_line).next().is_some() {
+            if !changes.touches(&def) {
                 continue;
             }
             let target = Resolver::target_of(&def);
+            let mut targets = Targets::default();
+            targets.add(target);
+            if target.is_none() {
+                targets.add_home(path);
+            }
             let callers = idx
                 .named(def.name)
                 .filter(|(_, s)| s.role == Role::Ref)
@@ -119,7 +320,8 @@ pub fn impact(idx: &Index, changed: &BTreeMap<String, BTreeSet<usize>>) -> Vec<I
                     path: p.to_string(),
                     line: s.line,
                     within: enclosing_def(idx, p, s.line).map(|d| qualified(d.container, d.name)),
-                    changed: changed.get(p).is_some_and(|l| l.contains(&s.line)),
+                    changed: changed.get(p).is_some_and(|c| c.lines.contains(&s.line)),
+                    resolved: resolver.resolves(p, &s, &targets),
                 })
                 .collect();
             result.push(Impacted {
@@ -159,7 +361,7 @@ diff --git a/gone.go b/gone.go
 ";
         let m = parse_diff(diff);
         assert_eq!(
-            m["a.go"].iter().copied().collect::<Vec<_>>(),
+            m["a.go"].lines.iter().copied().collect::<Vec<_>>(),
             vec![4, 5, 12, 21]
         );
         assert!(!m.contains_key("gone.go"));
@@ -180,7 +382,10 @@ diff --git a/a.c b/a.c
 +b
 ";
         let m = parse_diff(diff);
-        assert_eq!(m["a.c"].iter().copied().collect::<Vec<_>>(), vec![2, 3, 10]);
+        assert_eq!(
+            m["a.c"].lines.iter().copied().collect::<Vec<_>>(),
+            vec![2, 3, 10]
+        );
     }
 
     /// Codex review: git quotes non-ASCII paths by default, which hid their changes.

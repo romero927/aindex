@@ -291,7 +291,7 @@ mod tests {
         std::fs::create_dir(dir.path().join(".github")).unwrap();
         std::fs::write(dir.path().join(".github/ci.yml"), "run: setPalette\n").unwrap();
         std::fs::write(dir.path().join(".git/HEAD"), "setPalette\n").unwrap();
-        // ripgrep's `.ignore` is not git's: git still sees c.txt.
+        // `.ignore` leaves c.txt out of the text check as well as the index.
         std::fs::write(dir.path().join(".ignore"), "c.txt\n").unwrap();
         std::fs::write(dir.path().join("c.txt"), "setPalette\n").unwrap();
         let scan = search(dir.path(), &["setPalette"]);
@@ -321,14 +321,6 @@ mod tests {
             .iter()
             .map(|l| (l.path.as_str(), l.line))
             .collect();
-        assert_eq!(
-            at,
-            [
-                (".github/ci.yml", 1),
-                ("a.json", 1),
-                ("b.md", 2),
-                ("c.txt", 1)
-            ]
-        );
+        assert_eq!(at, [(".github/ci.yml", 1), ("a.json", 1), ("b.md", 2),]);
     }
 }

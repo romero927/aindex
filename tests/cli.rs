@@ -337,3 +337,108 @@ fn scoped_refs_resolve_path_aliases_and_drop_packages() {
         "src/a.jsx (2) [def src/drawer/Section.jsx]: 1 2\nsrc/drawer/Section.jsx (1) [def src/drawer/Section.jsx]: 2\nsrc/m.jsx (2) [def ?]: 1 2\n"
     );
 }
+
+fn commit(p: &Path) {
+    run(p, "git", &["add", "-A"]);
+    run(
+        p,
+        "git",
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "c",
+        ],
+    );
+}
+
+/// Issue #12: a sibling on the same line is not changed, and callers of a method on an
+/// object literal (no type to match the receiver against) are marked `?`.
+#[test]
+fn impact_is_span_granular_and_marks_unknown_receivers() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    run(p, "git", &["init", "-q"]);
+    fs::write(
+        p.join("helper.js"),
+        "const logger = { info() {}, debug() {}, error() {} };\nmodule.exports = { logger };\n",
+    )
+    .unwrap();
+    fs::write(
+        p.join("svc.js"),
+        "class Svc {\n  a() { this.log.debug(\"a\"); }\n  b() { console.error(\"b\"); }\n}\n",
+    )
+    .unwrap();
+    commit(p);
+    fs::write(
+        p.join("helper.js"),
+        "const logger = { info() {}, debug() { return 1 }, error() {} };\nmodule.exports = { logger };\n",
+    )
+    .unwrap();
+    let out = aindex(p, &["impact"]);
+    assert!(out.contains("method debug"), "{out}");
+    assert!(out.contains("svc.js:2?  in Svc.a"), "{out}");
+    assert!(!out.contains("info") && !out.contains("error"), "{out}");
+}
+
+/// Issue #11: a root that is a folder of git repos diffs each repo under it.
+#[test]
+fn impact_over_a_folder_of_repos() {
+    let ws = tempfile::tempdir().unwrap();
+    let w = ws.path();
+    let a = w.join("repo-a");
+    fs::create_dir_all(&a).unwrap();
+    run(&a, "git", &["init", "-q"]);
+    fs::write(
+        a.join("greet.js"),
+        "export function greet(n) { return n; }\n",
+    )
+    .unwrap();
+    commit(&a);
+    let b = w.join("group/repo-b");
+    fs::create_dir_all(&b).unwrap();
+    run(&b, "git", &["init", "-q"]); // no commits: skipped with a note
+    fs::write(
+        w.join("use.js"),
+        "import { greet } from './repo-a/greet.js';\ngreet(1);\n",
+    )
+    .unwrap();
+    fs::write(
+        a.join("greet.js"),
+        "export function greet(n, m) { return m; }\n",
+    )
+    .unwrap();
+    aindex(w, &["index"]);
+    let out = aindex(w, &["impact"]);
+    assert!(
+        out.starts_with("repo-a/greet.js:1  function greet"),
+        "{out}"
+    );
+    assert!(out.contains("use.js:2"), "{out}");
+    assert_eq!(aindex(w, &["impact", "--repo", "repo-a"]), out);
+}
+
+/// Issue #10: `.ignore` (and `.gitignore` outside a git repo) leave folders out.
+#[test]
+fn ignore_files_apply_outside_git() {
+    let ws = tempfile::tempdir().unwrap();
+    let w = ws.path();
+    fs::create_dir_all(w.join("keep")).unwrap();
+    fs::create_dir_all(w.join("notes")).unwrap();
+    fs::create_dir_all(w.join("scratch")).unwrap();
+    for d in ["keep", "notes", "scratch"] {
+        fs::write(w.join(d).join("a.js"), "export function used() {}\n").unwrap();
+    }
+    fs::write(w.join(".ignore"), "notes/\n").unwrap();
+    fs::write(w.join(".gitignore"), "scratch/\n").unwrap();
+    aindex(w, &["index"]);
+    assert_eq!(
+        aindex(w, &["def", "used"]).trim(),
+        "keep/a.js:1:17  function  used  | export function used() {}"
+    );
+}

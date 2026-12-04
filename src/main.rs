@@ -58,6 +58,10 @@ enum Cmd {
     Impact {
         #[arg(default_value = "HEAD")]
         rev: String,
+        /// When the root is a folder of git repos: diff only this one (a path under the
+        /// root). By default every repo under it is diffed.
+        #[arg(long)]
+        repo: Option<String>,
     },
     /// Run as an MCP server over stdio, exposing the queries above as tools.
     Serve,
@@ -164,12 +168,15 @@ fn main() -> Result<()> {
             query::annotate(&idx, &root, &mut hits);
             print_hits(cli.json, &hits, &problems)?;
         }
-        Cmd::Impact { rev } => {
+        Cmd::Impact { rev, repo } => {
             let (idx, problems) = query::fresh_index(&root)?;
             if let Some(note) = problems.summary() {
                 eprintln!("note: {note}");
             }
-            let changed = impact::changed_lines(&root, &rev)?;
+            let (changed, notes) = impact::workspace_changes(&root, &rev, repo.as_deref())?;
+            for n in &notes {
+                eprintln!("note: {n}");
+            }
             let report = impact::impact(&idx, &changed);
             if cli.json {
                 print_json(&report)?;
