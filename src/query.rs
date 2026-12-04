@@ -188,8 +188,9 @@ pub fn refs(idx: &Index, name: &str) -> Vec<Hit> {
 /// References for a query that may name one definition's file (`drawer/Section.jsx:Section`).
 /// When several JS/TS files define the name, each JS/TS reference is bound to one of them
 /// through its file's relative import (`def`); a scoped query keeps only those bound to that
-/// file. Returns the hits and how many a scope dropped because they could not be bound.
-pub fn find_refs(idx: &Index, root: &Path, query: &str) -> (Vec<Hit>, usize) {
+/// file. A scope drops only references bound to another definition; ones it can't bind
+/// stay, marked `[def ?]`. Returns the hits and a note on what the scope did, if anything.
+pub fn find_refs(idx: &Index, root: &Path, query: &str) -> (Vec<Hit>, Option<String>) {
     let (scope, name) = match query.rsplit_once(':') {
         Some((f, n)) if !n.is_empty() && idx.files.contains_key(f.trim_start_matches("./")) => {
             (Some(f.trim_start_matches("./")), n)
@@ -198,7 +199,12 @@ pub fn find_refs(idx: &Index, root: &Path, query: &str) -> (Vec<Hit>, usize) {
     };
     let mut hits = refs(idx, name);
     if split_qualified(name).0.is_some() {
-        return (hits, 0);
+        return (hits, None);
+    }
+    if let Some(f) = scope
+        && !idx.named(name).any(|(p, s)| s.role == Role::Def && p == f)
+    {
+        return (Vec::new(), Some(format!("{f} does not define {name}")));
     }
     let homes: Vec<&str> = idx
         .named(name)
@@ -206,17 +212,31 @@ pub fn find_refs(idx: &Index, root: &Path, query: &str) -> (Vec<Hit>, usize) {
         .map(|(p, _)| p)
         .collect();
     if homes.len() < 2 && scope.is_none() {
-        return (hits, 0);
+        return (hits, None);
     }
     bind_defs(idx, root, &mut hits, &homes);
     let Some(scope) = scope else {
-        return (hits, 0);
+        return (hits, None);
     };
     let before = hits.len();
-    hits.retain(|h| h.def.as_deref() != Some("?"));
-    let unbound = before - hits.len();
-    hits.retain(|h| h.def.as_deref() == Some(scope));
-    (hits, unbound)
+    hits.retain(|h| h.def.as_deref().is_none_or(|d| d == scope || d == "?"));
+    let dropped = before - hits.len();
+    let unbound = hits
+        .iter()
+        .filter(|h| h.def.as_deref() == Some("?"))
+        .count();
+    let mut note = Vec::new();
+    if dropped > 0 {
+        note.push(format!(
+            "{dropped} bound to other definitions of {name} dropped"
+        ));
+    }
+    if unbound > 0 && homes.len() > 1 {
+        note.push(format!(
+            "{unbound} kept marked [def ?]: not tied to one definition by a relative import, so they may belong to another"
+        ));
+    }
+    (hits, (!note.is_empty()).then(|| note.join("; ")))
 }
 
 fn is_js(path: &str) -> bool {
@@ -246,11 +266,17 @@ fn bind_defs(idx: &Index, root: &Path, hits: &mut [Hit], homes: &[&str]) {
                 .and_then(|text| {
                     group
                         .iter()
-                        .filter(|h| h.kind == "import" || h.kind == "destructure")
+                        .filter(|h| matches!(h.kind.as_str(), "import" | "export" | "destructure"))
                         .find_map(|h| import_spec(&text, h.line, h.col))
                 })
                 .and_then(|spec| resolve_module(idx, &path, &spec))
-                .filter(|f| homes.contains(&f.as_str()))
+                .and_then(|f| {
+                    if homes.contains(&f.as_str()) {
+                        Some(f)
+                    } else {
+                        through_barrel(idx, root, &f, homes)
+                    }
+                })
         };
         for h in group {
             // A member access (`x.name()`) is not what an import binds: left unmarked.
@@ -259,6 +285,31 @@ fn bind_defs(idx: &Index, root: &Path, hits: &mut [Hit], homes: &[&str]) {
             }
         }
     }
+}
+
+/// For a barrel file (`index.js` re-exporting with `export * from './x'`, `export { X } from`
+/// or `...require('./x')`), the one defining file among the modules it re-exports from.
+fn through_barrel(idx: &Index, root: &Path, barrel: &str, homes: &[&str]) -> Option<String> {
+    let text = std::fs::read_to_string(root.join(barrel)).ok()?;
+    let mut found: Vec<String> = Vec::new();
+    for pat in ["from", "require("] {
+        for (i, _) in text.match_indices(pat) {
+            let s = text[i + pat.len()..].trim_start();
+            let Some(q) = s.chars().next().filter(|c| matches!(c, '\'' | '"')) else {
+                continue;
+            };
+            let Some(spec) = s[1..].split(q).next() else {
+                continue;
+            };
+            if let Some(f) = resolve_module(idx, barrel, spec)
+                && homes.contains(&f.as_str())
+                && !found.contains(&f)
+            {
+                found.push(f);
+            }
+        }
+    }
+    (found.len() == 1).then(|| found.remove(0))
 }
 
 /// The module string of the import or require statement holding line:col.

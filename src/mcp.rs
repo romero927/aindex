@@ -622,13 +622,14 @@ impl Aindex {
         Parameters(args): Parameters<RefArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.with_index(move |root, idx| {
-            let (mut hits, unbound) = query::find_refs(idx, root, &args.name);
+            let (mut hits, scope_note) = query::find_refs(idx, root, &args.name);
             if args.resolved_only == Some(true) {
                 hits.retain(|h| h.resolved != Some(false));
             }
             let mut note = unresolved_note(&hits);
-            if unbound > 0 {
-                note += &format!("; {unbound} not tied to a definition by a relative import were dropped (query the bare name to see them)");
+            let scoped_empty = hits.is_empty() && scope_note.is_some();
+            if let Some(s) = scope_note {
+                note += &format!("; {s}");
             }
             let out = limited(
                 idx,
@@ -641,7 +642,9 @@ impl Aindex {
                     brief: args.brief == Some(true),
                 },
             );
-            Ok(if note.is_empty() {
+            Ok(if scoped_empty {
+                format!("no references bound to this definition{note}")
+            } else if note.is_empty() {
                 out
             } else {
                 format!("references{note}:\n{out}")

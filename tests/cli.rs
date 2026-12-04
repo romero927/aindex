@@ -231,3 +231,57 @@ fn refs_bind_to_the_imported_definition() {
     let json = aindex(p, &["--json", "refs", "Section"]);
     assert!(json.contains("\"def\": \"filter/Section.jsx\""), "{json}");
 }
+
+#[test]
+fn scoped_refs_follow_barrels_and_keep_unbound() {
+    let dir = git_repo();
+    let p = dir.path();
+    fs::create_dir(p.join("cjs")).unwrap();
+    fs::create_dir(p.join("esm")).unwrap();
+    let files = [
+        (
+            "cjs/client.js",
+            "class Client {}\nmodule.exports = { Client };\n",
+        ),
+        (
+            "cjs/index.js",
+            "module.exports = { ...require('./client') };\n",
+        ),
+        (
+            "use-cjs.js",
+            "const { Client } = require('./cjs');\nnew Client();\n",
+        ),
+        ("esm/widget.js", "export class Widget {}\n"),
+        ("esm/gadget.js", "export const Gadget = () => null;\n"),
+        (
+            "esm/index.js",
+            "export * from './widget';\nexport { Gadget } from './gadget';\n",
+        ),
+        (
+            "use-esm.js",
+            "import { Widget, Gadget } from './esm';\nnew Widget();\nGadget();\n",
+        ),
+        ("other.js", "export class Widget {}\n"),
+        (
+            "use-pkg.js",
+            "import { Widget } from 'pkg';\nnew Widget();\n",
+        ),
+    ];
+    for (f, src) in files {
+        fs::write(p.join(f), src).unwrap();
+    }
+    let brief = |q: &str| aindex(p, &["refs", "--brief", q]);
+    assert_eq!(
+        brief("cjs/client.js:Client"),
+        "cjs/client.js (1) [def cjs/client.js]: 2\nuse-cjs.js (2) [def cjs/client.js]: 1? 2\n"
+    );
+    assert_eq!(
+        brief("esm/gadget.js:Gadget"),
+        "esm/index.js (1) [def esm/gadget.js]: 2\nuse-esm.js (2) [def esm/gadget.js]: 1 3\n"
+    );
+    // Two definitions: the barrel import binds; the package import stays, marked `?`.
+    assert_eq!(
+        brief("esm/widget.js:Widget"),
+        "use-esm.js (2) [def esm/widget.js]: 1 2\nuse-pkg.js (2) [def ?]: 1 2\n"
+    );
+}

@@ -140,11 +140,9 @@ fn main() -> Result<()> {
             brief,
         } => {
             let (idx, problems) = query::fresh_index(&root)?;
-            let (mut hits, unbound) = query::find_refs(&idx, &root, &name);
-            if unbound > 0 {
-                eprintln!(
-                    "note: {unbound} references not tied to a definition by a relative import were dropped (query the bare name to see them)"
-                );
+            let (mut hits, scope_note) = query::find_refs(&idx, &root, &name);
+            if let Some(n) = &scope_note {
+                eprintln!("note: {n}");
             }
             if resolved_only {
                 hits.retain(|h| h.resolved != Some(false));
@@ -155,7 +153,7 @@ fn main() -> Result<()> {
             if cli.json {
                 return print_json(&hits);
             }
-            if hits.is_empty() {
+            if hits.is_empty() && scope_note.is_none() {
                 print_hits(false, &hits, &problems)?;
             }
             print!("{}", query::format_refs(&hits, &name, brief));
