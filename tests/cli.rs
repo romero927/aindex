@@ -191,3 +191,43 @@ fn alias_uses_report_the_alias_token() {
     assert!(json.contains("\"alias_of\": \"Header\""), "{json}");
     assert!(json.contains("\"code\""), "{json}");
 }
+
+#[test]
+fn refs_bind_to_the_imported_definition() {
+    let dir = git_repo();
+    let p = dir.path();
+    for d in ["drawer", "filter"] {
+        fs::create_dir(p.join(d)).unwrap();
+        fs::write(
+            p.join(d).join("Section.jsx"),
+            "const Section = () => <div />;\nexport default Section;\n",
+        )
+        .unwrap();
+    }
+    fs::write(
+        p.join("a.jsx"),
+        "import Section from './drawer/Section';\nexport const A = () => <Section></Section>;\n",
+    )
+    .unwrap();
+    fs::write(
+        p.join("b.jsx"),
+        "import Section from './filter/Section';\nexport const B = () => <Section />;\n",
+    )
+    .unwrap();
+    let all = aindex(p, &["refs", "--brief", "Section"]);
+    assert!(
+        all.contains("a.jsx (3) [def drawer/Section.jsx]: 1 2 2\n"),
+        "{all}"
+    );
+    assert!(
+        all.contains("b.jsx (2) [def filter/Section.jsx]: 1 2\n"),
+        "{all}"
+    );
+    let one = aindex(p, &["refs", "--brief", "drawer/Section.jsx:Section"]);
+    assert_eq!(
+        one,
+        "a.jsx (3) [def drawer/Section.jsx]: 1 2 2\ndrawer/Section.jsx (1) [def drawer/Section.jsx]: 2\n"
+    );
+    let json = aindex(p, &["--json", "refs", "Section"]);
+    assert!(json.contains("\"def\": \"filter/Section.jsx\""), "{json}");
+}

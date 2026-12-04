@@ -140,7 +140,12 @@ fn main() -> Result<()> {
             brief,
         } => {
             let (idx, problems) = query::fresh_index(&root)?;
-            let mut hits = query::refs(&idx, &name);
+            let (mut hits, unbound) = query::find_refs(&idx, &root, &name);
+            if unbound > 0 {
+                eprintln!(
+                    "note: {unbound} references not tied to a definition by a relative import were dropped (query the bare name to see them)"
+                );
+            }
             if resolved_only {
                 hits.retain(|h| h.resolved != Some(false));
             }

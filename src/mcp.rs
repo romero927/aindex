@@ -520,7 +520,7 @@ impl Aindex {
     ) -> Result<CallToolResult, McpError> {
         self.with_index(move |root, idx| {
             let defs = query::defs(idx, &args.name);
-            let refs = query::refs(idx, &args.name);
+            let (refs, _) = query::find_refs(idx, root, &args.name);
             let covered: HashSet<(String, usize)> = defs
                 .iter()
                 .chain(&refs)
@@ -609,7 +609,7 @@ impl Aindex {
     }
 
     #[tool(
-        description = "Find references to a symbol: call sites and type uses. Returns `path:line:col  kind  name` lines. Pass `Type.name` (as printed by find_definition) to keep only references that may target that type's member; references through other types or modules are dropped, and a variable's type is inferred from simple bindings in its file (`x = new T()`, `x: T`). Calls on values of unknown type are kept but marked `?` after the kind; pass resolved_only=true to drop them. Results are grouped by file; pass brief=true for just the line numbers per file when you only need where and how many.",
+        description = "Find references to a symbol: call sites and type uses. Returns `path:line:col  kind  name` lines. Pass `Type.name` (as printed by find_definition) to keep only references that may target that type's member; references through other types or modules are dropped, and a variable's type is inferred from simple bindings in its file (`x = new T()`, `x: T`). Calls on values of unknown type are kept but marked `?` after the kind; pass resolved_only=true to drop them. When several JS/TS files define the name, each file's references show `[def FILE]`, the definition its relative import binds them to (`?` when unknown); pass `FILE:name` (e.g. `src/drawer/Section.jsx:Section`) to keep only references bound to that definition. Results are grouped by file; pass brief=true for just the line numbers per file when you only need where and how many.",
         annotations(
             title = "Find references",
             read_only_hint = true,
@@ -622,11 +622,14 @@ impl Aindex {
         Parameters(args): Parameters<RefArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.with_index(move |root, idx| {
-            let mut hits = query::refs(idx, &args.name);
+            let (mut hits, unbound) = query::find_refs(idx, root, &args.name);
             if args.resolved_only == Some(true) {
                 hits.retain(|h| h.resolved != Some(false));
             }
-            let note = unresolved_note(&hits);
+            let mut note = unresolved_note(&hits);
+            if unbound > 0 {
+                note += &format!("; {unbound} not tied to a definition by a relative import were dropped (query the bare name to see them)");
+            }
             let out = limited(
                 idx,
                 root,

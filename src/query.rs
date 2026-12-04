@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::impact::{Impacted, enclosing_def};
 use crate::index::{self, Index, Role, Sym, is_type_kind};
-use crate::resolve::{Resolver, Targets, split_qualified};
+use crate::resolve::{DESTRUCTURED, Resolver, Targets, split_qualified};
 
 #[derive(Debug, Serialize)]
 pub struct Hit {
@@ -35,6 +35,14 @@ pub struct Hit {
     /// while `name` is the token actually there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alias_of: Option<String>,
+    /// For JS/TS references when several files define the name: the file whose definition
+    /// this one is bound to through a relative import (or its own file), else `?`. Not set
+    /// for member accesses (`x.name()`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub def: Option<String>,
+    /// A member access (`x.name`), which an import binding says nothing about.
+    #[serde(skip)]
+    member: bool,
     #[serde(skip)]
     role: Option<Role>,
 }
@@ -52,6 +60,8 @@ impl Hit {
             code: None,
             resolved: None,
             alias_of: None,
+            def: None,
+            member: false,
             role: Some(s.role),
         }
     }
@@ -165,11 +175,145 @@ pub fn refs(idx: &Index, name: &str) -> Vec<Hit> {
         .filter(|(p, s)| targets.is_empty() || resolver.may_target_any(p, s, &targets))
         .map(|(p, s)| {
             let mut h = Hit::new(p, &s);
+            h.member = s
+                .qualifier
+                .is_some_and(|q| !q.is_empty() && q != DESTRUCTURED);
             // No definition to resolve against (a library function): not marked either way.
             h.resolved = (!targets.is_empty()).then(|| resolver.resolves(p, &s, &targets));
             h
         })
         .collect()
+}
+
+/// References for a query that may name one definition's file (`drawer/Section.jsx:Section`).
+/// When several JS/TS files define the name, each JS/TS reference is bound to one of them
+/// through its file's relative import (`def`); a scoped query keeps only those bound to that
+/// file. Returns the hits and how many a scope dropped because they could not be bound.
+pub fn find_refs(idx: &Index, root: &Path, query: &str) -> (Vec<Hit>, usize) {
+    let (scope, name) = match query.rsplit_once(':') {
+        Some((f, n)) if !n.is_empty() && idx.files.contains_key(f.trim_start_matches("./")) => {
+            (Some(f.trim_start_matches("./")), n)
+        }
+        _ => (None, query),
+    };
+    let mut hits = refs(idx, name);
+    if split_qualified(name).0.is_some() {
+        return (hits, 0);
+    }
+    let homes: Vec<&str> = idx
+        .named(name)
+        .filter(|(p, s)| s.role == Role::Def && s.container.is_none() && is_js(p))
+        .map(|(p, _)| p)
+        .collect();
+    if homes.len() < 2 && scope.is_none() {
+        return (hits, 0);
+    }
+    bind_defs(idx, root, &mut hits, &homes);
+    let Some(scope) = scope else {
+        return (hits, 0);
+    };
+    let before = hits.len();
+    hits.retain(|h| h.def.as_deref() != Some("?"));
+    let unbound = before - hits.len();
+    hits.retain(|h| h.def.as_deref() == Some(scope));
+    (hits, unbound)
+}
+
+fn is_js(path: &str) -> bool {
+    const EXTS: [&str; 10] = [
+        "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "vue", "svelte",
+    ];
+    path.rsplit_once('.')
+        .is_some_and(|(_, e)| EXTS.contains(&e))
+}
+
+fn bind_defs(idx: &Index, root: &Path, hits: &mut [Hit], homes: &[&str]) {
+    let mut i = 0;
+    while i < hits.len() {
+        let path = hits[i].path.clone();
+        let n = hits[i..].iter().take_while(|h| h.path == path).count();
+        let group = &mut hits[i..i + n];
+        i += n;
+        if !is_js(&path) {
+            continue;
+        }
+        // The module this file imports the name from, found at its import or require.
+        let bound = if homes.contains(&path.as_str()) {
+            Some(path.clone())
+        } else {
+            std::fs::read_to_string(root.join(&path))
+                .ok()
+                .and_then(|text| {
+                    group
+                        .iter()
+                        .filter(|h| h.kind == "import" || h.kind == "destructure")
+                        .find_map(|h| import_spec(&text, h.line, h.col))
+                })
+                .and_then(|spec| resolve_module(idx, &path, &spec))
+                .filter(|f| homes.contains(&f.as_str()))
+        };
+        for h in group {
+            // A member access (`x.name()`) is not what an import binds: left unmarked.
+            if !h.member {
+                h.def = Some(bound.clone().unwrap_or_else(|| "?".to_string()));
+            }
+        }
+    }
+}
+
+/// The module string of the import or require statement holding line:col.
+fn import_spec(text: &str, line: usize, col: usize) -> Option<String> {
+    let start = text
+        .split_inclusive('\n')
+        .take(line - 1)
+        .map(str::len)
+        .sum::<usize>()
+        + col
+        - 1;
+    let rest = text.get(start..)?;
+    let mut end = rest.len().min(2000);
+    for stop in [";", "\nimport ", "\nexport ", "\nconst ", "\nlet ", "\n\n"] {
+        if let Some(i) = rest[..end].find(stop) {
+            end = i;
+        }
+    }
+    let stmt = rest.get(..end)?;
+    let at = stmt
+        .rfind("from")
+        .map(|i| i + 4)
+        .or_else(|| stmt.find("require(").map(|i| i + 8))?;
+    let s = stmt[at..].trim_start();
+    let q = s.chars().next().filter(|c| matches!(c, '\'' | '"' | '`'))?;
+    Some(s[1..].split(q).next()?.to_string())
+}
+
+/// The indexed file a relative module path from `from` names, trying the usual extensions.
+fn resolve_module(idx: &Index, from: &str, spec: &str) -> Option<String> {
+    if !spec.starts_with('.') {
+        return None;
+    }
+    let mut parts: Vec<&str> = from.split('/').collect();
+    parts.pop();
+    for c in spec.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            c => parts.push(c),
+        }
+    }
+    let base = parts.join("/");
+    let stem = base
+        .strip_suffix(".js")
+        .or_else(|| base.strip_suffix(".jsx"))
+        .or_else(|| base.strip_suffix(".mjs"))
+        .unwrap_or(&base);
+    const EXTS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
+    std::iter::once(base.clone())
+        .chain(EXTS.iter().map(|e| format!("{stem}.{e}")))
+        .chain(EXTS.iter().map(|e| format!("{base}/index.{e}")))
+        .find(|f| idx.files.contains_key(f))
 }
 
 /// How many of `hits` are references marked unresolved.
@@ -315,8 +459,13 @@ pub fn format_refs(hits: &[Hit], query: &str, brief: bool) -> String {
         let n = hits[i..].iter().take_while(|h| &h.path == path).count();
         let group = &hits[i..i + n];
         i += n;
+        let def = group[0]
+            .def
+            .as_deref()
+            .filter(|d| group.iter().all(|h| h.def.as_deref() == Some(d)));
+        let tag = def.map(|d| format!(" [def {d}]")).unwrap_or_default();
         if brief {
-            let _ = write!(out, "{path} ({n}):");
+            let _ = write!(out, "{path} ({n}){tag}:");
             for h in group {
                 let mark = if h.resolved == Some(false) { "?" } else { "" };
                 let _ = write!(out, " {}{mark}", h.line);
@@ -324,7 +473,7 @@ pub fn format_refs(hits: &[Hit], query: &str, brief: bool) -> String {
             out.push('\n');
             continue;
         }
-        let _ = writeln!(out, "{path}");
+        let _ = writeln!(out, "{path}{tag}");
         for h in group {
             let _ = write!(
                 out,
@@ -340,6 +489,9 @@ pub fn format_refs(hits: &[Hit], query: &str, brief: bool) -> String {
             }
             if let Some(w) = &h.within {
                 let _ = write!(out, " in {w}");
+            }
+            if let (None, Some(d)) = (def, &h.def) {
+                let _ = write!(out, " [def {d}]");
             }
             if let Some(c) = &h.code {
                 let _ = write!(out, " | {c}");
