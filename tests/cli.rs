@@ -58,8 +58,8 @@ fn def_and_refs() {
     );
     let refs = aindex(p, &["refs", "Parse"]);
     assert!(
-        refs.contains("lib.go:8:9  call  Parse  in Use  | return Parse(\"x\")")
-            && refs.contains("other.go:4:"),
+        refs.contains("lib.go\n  8:9 call in Use | return Parse(\"x\")")
+            && refs.contains("other.go\n  4:"),
         "{refs}"
     );
 }
@@ -110,9 +110,11 @@ fn qualified_names_separate_same_named_methods() {
     assert!(defs.contains("m.rs:8:8  method  Index.build"), "{defs}");
     assert!(defs.contains("m.rs:2:12  method  build"), "{defs}");
 
+    // Grouped by file: `m.rs`, then `  line:col kind ...`.
     let lines = |out: String| -> Vec<String> {
         out.lines()
-            .map(|l| l.split_whitespace().next().unwrap().to_string())
+            .filter(|l| l.starts_with("  "))
+            .map(|l| format!("m.rs:{}", l.split_whitespace().next().unwrap()))
             .collect()
     };
     assert_eq!(
@@ -161,6 +163,12 @@ fn functions_passed_as_values_are_references() {
     )
     .unwrap();
     let refs = aindex(p, &["refs", "resize"]);
-    assert!(refs.contains("app.js:2:1  call"), "{refs}");
-    assert!(refs.contains("app.js:3:35  value"), "{refs}");
+    assert_eq!(
+        refs,
+        "app.js\n  2:1 call | resize();\n  3:35 value | window.addEventListener('resize', resize);\n"
+    );
+    assert_eq!(
+        aindex(p, &["refs", "--brief", "resize"]),
+        "app.js (2): 2 3\n"
+    );
 }

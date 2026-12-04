@@ -287,6 +287,53 @@ pub fn format_hits(hits: &[Hit]) -> String {
     out
 }
 
+/// References grouped by file: the path once, then `line:col kind [name] [in X] | code`.
+/// The name is shown only when it differs from the queried one (a `Type.name` container).
+/// `brief`: one row per file with only the line numbers (`?` marks unresolved ones).
+pub fn format_refs(hits: &[Hit], query: &str, brief: bool) -> String {
+    let base = query.rsplit(['.', ':']).next().unwrap_or(query);
+    let mut out = String::new();
+    let mut i = 0;
+    while i < hits.len() {
+        let path = &hits[i].path;
+        let n = hits[i..].iter().take_while(|h| &h.path == path).count();
+        let group = &hits[i..i + n];
+        i += n;
+        if brief {
+            let _ = write!(out, "{path} ({n}):");
+            for h in group {
+                let mark = if h.resolved == Some(false) { "?" } else { "" };
+                let _ = write!(out, " {}{mark}", h.line);
+            }
+            out.push('\n');
+            continue;
+        }
+        let _ = writeln!(out, "{path}");
+        for h in group {
+            let _ = write!(
+                out,
+                "  {}:{} {}{}",
+                h.line,
+                h.col,
+                h.kind,
+                if h.resolved == Some(false) { "?" } else { "" }
+            );
+            let name = qualified(h.container.as_deref(), &h.name);
+            if name != base {
+                let _ = write!(out, " {name}");
+            }
+            if let Some(w) = &h.within {
+                let _ = write!(out, " in {w}");
+            }
+            if let Some(c) = &h.code {
+                let _ = write!(out, " | {c}");
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
 pub fn qualified(container: Option<&str>, name: &str) -> String {
     match container {
         Some(c) => format!("{c}.{name}"),

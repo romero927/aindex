@@ -66,6 +66,8 @@ pub struct RefArgs {
     /// Drop references marked `?` (receiver type unknown). Stricter, but misses calls
     /// through variables whose type aindex can't infer.
     resolved_only: Option<bool>,
+    /// One line per file with only the line numbers, for "where and how many" (default false).
+    brief: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -245,6 +247,12 @@ fn unresolved_note(hits: &[query::Hit]) -> String {
     }
 }
 
+/// How [`limited`] prints hits: flat, or references grouped by file for this query.
+enum Layout<'a> {
+    Flat,
+    Refs { query: &'a str, brief: bool },
+}
+
 /// Format at most `limit` hits, annotating only those that are shown.
 fn limited(
     idx: &Index,
@@ -252,6 +260,7 @@ fn limited(
     mut hits: Vec<query::Hit>,
     limit: Option<usize>,
     empty: &str,
+    layout: Layout,
 ) -> String {
     if hits.is_empty() {
         return format!("{empty}\n");
@@ -259,8 +268,18 @@ fn limited(
     let limit = limit.unwrap_or(DEFAULT_LIMIT).max(1);
     let total = hits.len();
     hits.truncate(limit);
-    query::annotate(idx, root, &mut hits);
-    let mut out = query::format_hits(&hits);
+    let mut out = match layout {
+        Layout::Flat => {
+            query::annotate(idx, root, &mut hits);
+            query::format_hits(&hits)
+        }
+        Layout::Refs { query, brief } => {
+            if !brief {
+                query::annotate(idx, root, &mut hits);
+            }
+            query::format_refs(&hits, query, brief)
+        }
+    };
     if total > limit {
         out.push_str(&format!(
             "... {} more (raise `limit` to see them)\n",
@@ -526,10 +545,20 @@ impl Aindex {
             let mut out = format!(
                 "definitions ({}):\n{}references ({}{}):\n{}",
                 defs.len(),
-                limited(idx, root, defs, args.limit, NO_DEFS),
+                limited(idx, root, defs, args.limit, NO_DEFS, Layout::Flat),
                 refs.len(),
                 unresolved_note(&refs),
-                limited(idx, root, refs, args.limit, NO_REFS)
+                limited(
+                    idx,
+                    root,
+                    refs,
+                    args.limit,
+                    NO_REFS,
+                    Layout::Refs {
+                        query: &args.name,
+                        brief: false
+                    }
+                )
             );
             if let Some((callers, total)) = &callers {
                 out.push_str(&format_callers(
@@ -567,13 +596,20 @@ impl Aindex {
     ) -> Result<CallToolResult, McpError> {
         self.with_index(move |root, idx| {
             let hits = query::defs(idx, &args.name);
-            Ok(limited(idx, root, hits, args.limit, NO_DEFS.trim_start()))
+            Ok(limited(
+                idx,
+                root,
+                hits,
+                args.limit,
+                NO_DEFS.trim_start(),
+                Layout::Flat,
+            ))
         })
         .await
     }
 
     #[tool(
-        description = "Find references to a symbol: call sites and type uses. Returns `path:line:col  kind  name` lines. Pass `Type.name` (as printed by find_definition) to keep only references that may target that type's member; references through other types or modules are dropped, and a variable's type is inferred from simple bindings in its file (`x = new T()`, `x: T`). Calls on values of unknown type are kept but marked `?` after the kind; pass resolved_only=true to drop them.",
+        description = "Find references to a symbol: call sites and type uses. Returns `path:line:col  kind  name` lines. Pass `Type.name` (as printed by find_definition) to keep only references that may target that type's member; references through other types or modules are dropped, and a variable's type is inferred from simple bindings in its file (`x = new T()`, `x: T`). Calls on values of unknown type are kept but marked `?` after the kind; pass resolved_only=true to drop them. Results are grouped by file; pass brief=true for just the line numbers per file when you only need where and how many.",
         annotations(
             title = "Find references",
             read_only_hint = true,
@@ -591,7 +627,17 @@ impl Aindex {
                 hits.retain(|h| h.resolved != Some(false));
             }
             let note = unresolved_note(&hits);
-            let out = limited(idx, root, hits, args.limit, NO_REFS.trim_start());
+            let out = limited(
+                idx,
+                root,
+                hits,
+                args.limit,
+                NO_REFS.trim_start(),
+                Layout::Refs {
+                    query: &args.name,
+                    brief: args.brief == Some(true),
+                },
+            );
             Ok(if note.is_empty() {
                 out
             } else {
@@ -623,6 +669,7 @@ impl Aindex {
                 hits,
                 Some(usize::MAX),
                 "no definitions in this file",
+                Layout::Flat,
             ))
         })
         .await

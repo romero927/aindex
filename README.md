@@ -11,12 +11,17 @@ src/index.rs:114:12  method  Index.build  | pub fn build(root: &Path, previous: 
 src/lang.rs:75:4  function  build  | fn build() -> Vec<Lang> {
 
 $ aindex refs Index.build      # only calls that may target Index::build
-src/query.rs:94:31  call  build  in fresh_index  | let (idx, stats) = Index::build(root, prev.as_ref())?;
+src/query.rs
+  94:31 call in fresh_index | let (idx, stats) = Index::build(root, prev.as_ref())?;
 ...
 
 $ aindex refs start            # code inside anonymous callbacks is named after the call
-src/lib/components/TerrainBackground.svelte:419:7  call  start  in onMotionChange  | start();
-src/lib/components/TerrainBackground.svelte:455:5  call  start  in onMount callback  | start();
+src/lib/components/TerrainBackground.svelte
+  419:7 call in onMotionChange | start();
+  455:5 call in onMount callback | start();
+
+$ aindex refs --brief start    # where and how many: line numbers only
+src/lib/components/TerrainBackground.svelte (2): 419 455
 
 $ aindex impact HEAD~1
 internal/activity/activity.go:19  type FileChange  (8 refs, 5 not in diff)
@@ -50,7 +55,7 @@ aindex was called symdex before 0.4. An old `.symdex/` cache is still recognised
 |---|---|
 | `aindex index [--full]` | Build or refresh the index. Only files whose size or mtime changed are re-parsed. |
 | `aindex def NAME` | Where `NAME` is defined. Methods print as `Type.name`. |
-| `aindex refs NAME` | Where `NAME` is referenced (calls, type uses). Pass `Type.name` (or `Type::name`) to narrow to one type's member. A `?` after the kind (`call?`) marks a reference kept only because its receiver's type is unknown; `--resolved-only` drops those. |
+| `aindex refs NAME` | Where `NAME` is referenced (calls, type uses). Pass `Type.name` (or `Type::name`) to narrow to one type's member. A `?` after the kind (`call?`) marks a reference kept only because its receiver's type is unknown; `--resolved-only` drops those. Grouped by file (the path once, then `line:col kind in FUNCTION \| code`); `--brief` prints only line numbers per file. `--json` stays flat. |
 | `aindex outline FILE` | The definitions in one file, with what each is nested in. |
 | `aindex impact [REV]` | Definitions changed between `REV` (default `HEAD`) and the working tree, each with its references, the definition each reference sits in, and whether the diff touched it. |
 | `aindex serve` | Run as an MCP server over stdio (see [Use with coding agents](#use-with-coding-agents-mcp)). |
@@ -117,7 +122,8 @@ Every line carries its source line and enclosing function, as in the CLI. `find_
 definitions (1):
 lib.go:3:6  function  Parse  | func Parse() int { return 1 }
 references (1):
-lib.go:5:25  call  Parse  in Use  | func Use() int { return Parse() }
+lib.go
+  5:25 call in Use | func Use() int { return Parse() }
 text check: no other line in the repository contains the word `Parse` (whole-word search of every file git does not ignore), so nothing is missing above
 ```
 

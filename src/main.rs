@@ -48,6 +48,9 @@ enum Cmd {
         /// whose type aindex can't infer.
         #[arg(long)]
         resolved_only: bool,
+        /// One line per file with just the line numbers: for "where and how many".
+        #[arg(long)]
+        brief: bool,
     },
     /// List the definitions in FILE.
     Outline { file: PathBuf },
@@ -134,14 +137,23 @@ fn main() -> Result<()> {
         Cmd::Refs {
             name,
             resolved_only,
+            brief,
         } => {
             let (idx, problems) = query::fresh_index(&root)?;
             let mut hits = query::refs(&idx, &name);
             if resolved_only {
                 hits.retain(|h| h.resolved != Some(false));
             }
-            query::annotate(&idx, &root, &mut hits);
-            print_hits(cli.json, &hits, &problems)?;
+            if cli.json {
+                return print_json(&hits);
+            }
+            if hits.is_empty() {
+                print_hits(false, &hits, &problems)?;
+            }
+            if !brief {
+                query::annotate(&idx, &root, &mut hits);
+            }
+            print!("{}", query::format_refs(&hits, &name, brief));
         }
         Cmd::Outline { file } => {
             let (idx, problems) = query::fresh_index(&root)?;

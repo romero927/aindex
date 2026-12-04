@@ -128,13 +128,13 @@ fn tools_answer_queries() {
     assert_eq!(
         text,
         "definitions (1):\nlib.go:3:6  function  Parse  | func Parse() int { return 1 }\n\
-         references (1):\nlib.go:5:25  call  Parse  in Use  | func Use() int { return Parse() }\n\
+         references (1):\nlib.go\n  5:25 call in Use | func Use() int { return Parse() }\n\
          text check: no other line in the repository contains the word `Parse` (whole-word \
          search of every file git does not ignore), so nothing is missing above\n"
     );
 
     let (text, _) = s.call("find_references", json!({ "name": "Parse" }));
-    assert!(text.contains("lib.go:5:"), "{text}");
+    assert!(text.contains("lib.go\n  5:"), "{text}");
 
     let (text, _) = s.call("file_outline", json!({ "path": "lib.go" }));
     assert_eq!(text.lines().count(), 2, "{text}");
@@ -163,11 +163,13 @@ fn limit_truncates_results() {
     .unwrap();
     let mut s = Server::start(dir.path());
     let (text, _) = s.call("find_references", json!({ "name": "F", "limit": 2 }));
-    assert_eq!(text.lines().count(), 3, "{text}");
+    assert_eq!(text.lines().count(), 4, "{text}"); // the file, 2 refs, the note
     assert!(
         text.ends_with("... 3 more (raise `limit` to see them)\n"),
         "{text}"
     );
+    let (text, _) = s.call("find_references", json!({ "name": "F", "brief": true }));
+    assert_eq!(text, "a.go (5): 6 7 8 9 10\n");
 }
 
 /// Files aindex can't index are mentioned once, then again only with empty results.
