@@ -285,3 +285,55 @@ fn scoped_refs_follow_barrels_and_keep_unbound() {
         "use-esm.js (2) [def esm/widget.js]: 1 2\nuse-pkg.js (2) [def ?]: 1 2\n"
     );
 }
+
+#[test]
+fn scoped_refs_resolve_path_aliases_and_drop_packages() {
+    let dir = git_repo();
+    let p = dir.path();
+    fs::create_dir_all(p.join("src/drawer")).unwrap();
+    fs::create_dir_all(p.join("src/filter")).unwrap();
+    let files = [
+        (
+            "tsconfig.json",
+            "{\n  // aliases\n  \"compilerOptions\": { \"baseUrl\": \".\", \"paths\": { \"@/*\": [\"./src/*\"], }, },\n}\n",
+        ),
+        (
+            "package.json",
+            "{\"dependencies\": {\"@acme/ui\": \"1\"}}\n",
+        ),
+        (
+            "src/drawer/Section.jsx",
+            "const Section = () => <div />;\nexport default Section;\n",
+        ),
+        (
+            "src/filter/Section.jsx",
+            "const Section = () => <span />;\nexport default Section;\n",
+        ),
+        (
+            "src/a.jsx",
+            "import Section from '@/drawer/Section';\nexport const A = () => <Section />;\n",
+        ),
+        (
+            "src/pkg.jsx",
+            "import { Section } from '@acme/ui';\nexport const P = () => <Section />;\n",
+        ),
+        (
+            "src/m.jsx",
+            "import { Section } from '~/mystery';\nexport const M = () => <Section />;\n",
+        ),
+    ];
+    for (f, src) in files {
+        fs::write(p.join(f), src).unwrap();
+    }
+    let all = aindex(p, &["refs", "--brief", "Section"]);
+    assert!(
+        all.contains("src/pkg.jsx (2) [def external]: 1 2\n"),
+        "{all}"
+    );
+    // An import that is neither an alias nor a listed package stays unknown, not external.
+    assert!(all.contains("src/m.jsx (2) [def ?]: 1 2\n"), "{all}");
+    assert_eq!(
+        aindex(p, &["refs", "--brief", "src/drawer/Section.jsx:Section"]),
+        "src/a.jsx (2) [def src/drawer/Section.jsx]: 1 2\nsrc/drawer/Section.jsx (1) [def src/drawer/Section.jsx]: 2\nsrc/m.jsx (2) [def ?]: 1 2\n"
+    );
+}

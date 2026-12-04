@@ -36,7 +36,8 @@ pub struct Hit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alias_of: Option<String>,
     /// For JS/TS references when several files define the name: the file whose definition
-    /// this one is bound to through a relative import (or its own file), else `?`. Not set
+    /// this one is bound to through its import (or its own file), `external` for a package
+    /// import, else `?`. Not set
     /// for member accesses (`x.name()`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub def: Option<String>,
@@ -214,13 +215,17 @@ pub fn find_refs(idx: &Index, root: &Path, query: &str) -> (Vec<Hit>, Option<Str
     if homes.len() < 2 && scope.is_none() {
         return (hits, None);
     }
-    bind_defs(idx, root, &mut hits, &homes);
+    bind_defs(&Resolve::new(idx, root), &mut hits, &homes);
     let Some(scope) = scope else {
         return (hits, None);
     };
     let before = hits.len();
+    let external = hits
+        .iter()
+        .filter(|h| h.def.as_deref() == Some("external"))
+        .count();
     hits.retain(|h| h.def.as_deref().is_none_or(|d| d == scope || d == "?"));
-    let dropped = before - hits.len();
+    let dropped = before - hits.len() - external;
     let unbound = hits
         .iter()
         .filter(|h| h.def.as_deref() == Some("?"))
@@ -231,9 +236,12 @@ pub fn find_refs(idx: &Index, root: &Path, query: &str) -> (Vec<Hit>, Option<Str
             "{dropped} bound to other definitions of {name} dropped"
         ));
     }
+    if external > 0 {
+        note.push(format!("{external} imported from packages dropped"));
+    }
     if unbound > 0 && homes.len() > 1 {
         note.push(format!(
-            "{unbound} kept marked [def ?]: not tied to one definition by a relative import, so they may belong to another"
+            "{unbound} kept marked [def ?]: not tied to one definition by an import, so they may belong to another"
         ));
     }
     (hits, (!note.is_empty()).then(|| note.join("; ")))
@@ -247,7 +255,7 @@ fn is_js(path: &str) -> bool {
         .is_some_and(|(_, e)| EXTS.contains(&e))
 }
 
-fn bind_defs(idx: &Index, root: &Path, hits: &mut [Hit], homes: &[&str]) {
+fn bind_defs(r: &Resolve, hits: &mut [Hit], homes: &[&str]) {
     let mut i = 0;
     while i < hits.len() {
         let path = hits[i].path.clone();
@@ -259,29 +267,27 @@ fn bind_defs(idx: &Index, root: &Path, hits: &mut [Hit], homes: &[&str]) {
         }
         // The module this file imports the name from, found at its import or require.
         let bound = if homes.contains(&path.as_str()) {
-            Some(path.clone())
+            path.clone()
         } else {
-            std::fs::read_to_string(root.join(&path))
+            let spec = std::fs::read_to_string(r.root.join(&path))
                 .ok()
                 .and_then(|text| {
                     group
                         .iter()
                         .filter(|h| matches!(h.kind.as_str(), "import" | "export" | "destructure"))
                         .find_map(|h| import_spec(&text, h.line, h.col))
-                })
-                .and_then(|spec| resolve_module(idx, &path, &spec))
-                .and_then(|f| {
-                    if homes.contains(&f.as_str()) {
-                        Some(f)
-                    } else {
-                        through_barrel(idx, root, &f, homes)
-                    }
-                })
+                });
+            match spec.map(|s| r.module(&path, &s)) {
+                Some(Module::File(f)) if homes.contains(&f.as_str()) => f,
+                Some(Module::File(f)) => through_barrel(r, &f, homes).unwrap_or_else(|| "?".into()),
+                Some(Module::External) => "external".into(),
+                _ => "?".into(),
+            }
         };
         for h in group {
             // A member access (`x.name()`) is not what an import binds: left unmarked.
             if !h.member {
-                h.def = Some(bound.clone().unwrap_or_else(|| "?".to_string()));
+                h.def = Some(bound.clone());
             }
         }
     }
@@ -289,8 +295,8 @@ fn bind_defs(idx: &Index, root: &Path, hits: &mut [Hit], homes: &[&str]) {
 
 /// For a barrel file (`index.js` re-exporting with `export * from './x'`, `export { X } from`
 /// or `...require('./x')`), the one defining file among the modules it re-exports from.
-fn through_barrel(idx: &Index, root: &Path, barrel: &str, homes: &[&str]) -> Option<String> {
-    let text = std::fs::read_to_string(root.join(barrel)).ok()?;
+fn through_barrel(r: &Resolve, barrel: &str, homes: &[&str]) -> Option<String> {
+    let text = std::fs::read_to_string(r.root.join(barrel)).ok()?;
     let mut found: Vec<String> = Vec::new();
     for pat in ["from", "require("] {
         for (i, _) in text.match_indices(pat) {
@@ -301,7 +307,7 @@ fn through_barrel(idx: &Index, root: &Path, barrel: &str, homes: &[&str]) -> Opt
             let Some(spec) = s[1..].split(q).next() else {
                 continue;
             };
-            if let Some(f) = resolve_module(idx, barrel, spec)
+            if let Module::File(f) = r.module(barrel, spec)
                 && homes.contains(&f.as_str())
                 && !found.contains(&f)
             {
@@ -338,14 +344,205 @@ fn import_spec(text: &str, line: usize, col: usize) -> Option<String> {
     Some(s[1..].split(q).next()?.to_string())
 }
 
-/// The indexed file a relative module path from `from` names, trying the usual extensions.
-fn resolve_module(idx: &Index, from: &str, spec: &str) -> Option<String> {
-    if !spec.starts_with('.') {
-        return None;
+/// Where an import's module path leads.
+enum Module {
+    File(String),
+    /// A package (listed in a package.json, or a Node builtin): not a repo file.
+    External,
+    Unknown,
+}
+
+/// A tsconfig `paths` entry: the pattern and its targets.
+type PathAlias = (String, Vec<String>);
+
+/// Module resolution for one query: tsconfig/jsconfig `paths` and `baseUrl`, and the
+/// package.json dependencies seen so far (by directory).
+struct Resolve<'a> {
+    idx: &'a Index,
+    root: &'a Path,
+    /// Directory `paths` targets are relative to, and the patterns (`@/*` -> `./src/*`).
+    paths: Option<(String, Vec<PathAlias>)>,
+    base_url: Option<String>,
+    deps: std::cell::RefCell<HashMap<String, HashSet<String>>>,
+}
+
+impl<'a> Resolve<'a> {
+    fn new(idx: &'a Index, root: &'a Path) -> Self {
+        let mut r = Resolve {
+            idx,
+            root,
+            paths: None,
+            base_url: None,
+            deps: Default::default(),
+        };
+        for name in ["tsconfig.json", "jsconfig.json"] {
+            r.load_config(name, 0);
+            if r.paths.is_some() || r.base_url.is_some() {
+                break;
+            }
+        }
+        r
     }
-    let mut parts: Vec<&str> = from.split('/').collect();
-    parts.pop();
-    for c in spec.split('/') {
+
+    /// Reads `compilerOptions` from a config at `rel` (repo-relative), following a relative
+    /// `extends`; settings already found (from the extending file) win.
+    fn load_config(&mut self, rel: &str, depth: usize) {
+        let Some(v) = std::fs::read_to_string(self.root.join(rel))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&strip_jsonc(&t)).ok())
+        else {
+            return;
+        };
+        let dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
+        let opts = &v["compilerOptions"];
+        let base = opts["baseUrl"].as_str().and_then(|b| join(dir, b));
+        if self.base_url.is_none() {
+            self.base_url = base.clone();
+        }
+        if self.paths.is_none()
+            && let Some(map) = opts["paths"].as_object()
+        {
+            let pats = map
+                .iter()
+                .map(|(k, t)| {
+                    let ts = t.as_array().into_iter().flatten();
+                    (
+                        k.clone(),
+                        ts.filter_map(|t| t.as_str().map(str::to_string)).collect(),
+                    )
+                })
+                .collect();
+            self.paths = Some((base.unwrap_or_else(|| dir.to_string()), pats));
+        }
+        if depth < 4
+            && let Some(ext) = v["extends"].as_str().filter(|e| e.starts_with('.'))
+            && let Some(mut next) = join(dir, ext)
+        {
+            if !next.ends_with(".json") {
+                next.push_str(".json");
+            }
+            self.load_config(&next, depth + 1);
+        }
+    }
+
+    /// The module `spec` imported from file `from`.
+    fn module(&self, from: &str, spec: &str) -> Module {
+        let file = |base: Option<String>| base.and_then(|b| self.find_file(&b));
+        let dir = from.rsplit_once('/').map_or("", |(d, _)| d);
+        if spec.starts_with('.') {
+            return file(join(dir, spec)).map_or(Module::Unknown, Module::File);
+        }
+        if spec.starts_with('/') {
+            return Module::Unknown;
+        }
+        if let Some((pdir, pats)) = &self.paths {
+            for (pat, targets) in pats {
+                let star = match pat.split_once('*') {
+                    Some((pre, suf)) => spec.strip_prefix(pre).and_then(|r| r.strip_suffix(suf)),
+                    None => (pat == spec).then_some(""),
+                };
+                let Some(star) = star else { continue };
+                return targets
+                    .iter()
+                    .find_map(|t| file(join(pdir, &t.replace('*', star))))
+                    .map_or(Module::Unknown, Module::File);
+            }
+        }
+        if let Some(f) = self.base_url.as_ref().and_then(|b| file(join(b, spec))) {
+            return Module::File(f);
+        }
+        if self.is_package(dir, spec) {
+            Module::External
+        } else {
+            Module::Unknown
+        }
+    }
+
+    /// The indexed file for a repo-relative module path, trying the usual extensions.
+    fn find_file(&self, base: &str) -> Option<String> {
+        let stem = [".js", ".jsx", ".mjs"]
+            .iter()
+            .find_map(|e| base.strip_suffix(e))
+            .unwrap_or(base);
+        const EXTS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
+        std::iter::once(base.to_string())
+            .chain(EXTS.iter().map(|e| format!("{stem}.{e}")))
+            .chain(EXTS.iter().map(|e| format!("{base}/index.{e}")))
+            .find(|f| self.idx.files.contains_key(f))
+    }
+
+    /// A Node builtin, or a package listed in a package.json from `dir` up to the root.
+    fn is_package(&self, dir: &str, spec: &str) -> bool {
+        const BUILTINS: [&str; 18] = [
+            "assert",
+            "buffer",
+            "child_process",
+            "crypto",
+            "dns",
+            "events",
+            "fs",
+            "http",
+            "https",
+            "net",
+            "os",
+            "path",
+            "readline",
+            "stream",
+            "url",
+            "util",
+            "worker_threads",
+            "zlib",
+        ];
+        let mut segs = spec.split('/');
+        let first = segs.next().unwrap_or("");
+        let name = if first.starts_with('@') {
+            format!("{first}/{}", segs.next().unwrap_or(""))
+        } else {
+            first.to_string()
+        };
+        if spec.starts_with("node:") || BUILTINS.contains(&name.as_str()) {
+            return true;
+        }
+        let mut d = dir.to_string();
+        loop {
+            let mut deps = self.deps.borrow_mut();
+            let set = deps.entry(d.clone()).or_insert_with(|| {
+                let p = if d.is_empty() {
+                    "package.json".to_string()
+                } else {
+                    format!("{d}/package.json")
+                };
+                let v: serde_json::Value = std::fs::read_to_string(self.root.join(p))
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or_default();
+                [
+                    "dependencies",
+                    "devDependencies",
+                    "peerDependencies",
+                    "optionalDependencies",
+                ]
+                .iter()
+                .filter_map(|k| v[k].as_object())
+                .flat_map(|m| m.keys().cloned())
+                .collect()
+            });
+            if set.contains(&name) {
+                return true;
+            }
+            match d.rsplit_once('/') {
+                Some((up, _)) => d = up.to_string(),
+                None if !d.is_empty() => d.clear(),
+                None => return false,
+            }
+        }
+    }
+}
+
+/// `rel` joined onto the repo-relative directory `dir`, with `.` and `..` resolved.
+fn join(dir: &str, rel: &str) -> Option<String> {
+    let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    for c in rel.split('/') {
         match c {
             "" | "." => {}
             ".." => {
@@ -354,17 +551,48 @@ fn resolve_module(idx: &Index, from: &str, spec: &str) -> Option<String> {
             c => parts.push(c),
         }
     }
-    let base = parts.join("/");
-    let stem = base
-        .strip_suffix(".js")
-        .or_else(|| base.strip_suffix(".jsx"))
-        .or_else(|| base.strip_suffix(".mjs"))
-        .unwrap_or(&base);
-    const EXTS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
-    std::iter::once(base.clone())
-        .chain(EXTS.iter().map(|e| format!("{stem}.{e}")))
-        .chain(EXTS.iter().map(|e| format!("{base}/index.{e}")))
-        .find(|f| idx.files.contains_key(f))
+    Some(parts.join("/"))
+}
+
+/// JSON with comments and trailing commas (tsconfig) made plain JSON.
+fn strip_jsonc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let mut in_str = false;
+    while let Some(c) = chars.next() {
+        if in_str {
+            out.push(c);
+            if c == '\\' {
+                out.extend(chars.next());
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+            out.push(c);
+        } else if c == '/' && chars.peek() == Some(&'/') {
+            while chars.next().is_some_and(|c| c != '\n') {}
+            out.push('\n');
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut prev = ' ';
+            for c in chars.by_ref() {
+                if prev == '*' && c == '/' {
+                    break;
+                }
+                prev = c;
+            }
+        } else if c == '}' || c == ']' {
+            let t = out.trim_end().len();
+            if out[..t].ends_with(',') {
+                out.truncate(t - 1);
+            }
+            out.push(c);
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// How many of `hits` are references marked unresolved.

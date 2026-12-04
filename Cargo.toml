@@ -1,6 +1,6 @@
 [package]
 name = "aindex"
-version = "0.5.8"
+version = "0.5.9"
 edition = "2024"
 rust-version = "1.88"
 description = "Fast tree-sitter symbol index: definitions, references and git-diff impact"
