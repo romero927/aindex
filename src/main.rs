@@ -144,14 +144,14 @@ fn main() -> Result<()> {
             if resolved_only {
                 hits.retain(|h| h.resolved != Some(false));
             }
+            if !brief || cli.json {
+                query::annotate(&idx, &root, &mut hits);
+            }
             if cli.json {
                 return print_json(&hits);
             }
             if hits.is_empty() {
                 print_hits(false, &hits, &problems)?;
-            }
-            if !brief {
-                query::annotate(&idx, &root, &mut hits);
             }
             print!("{}", query::format_refs(&hits, &name, brief));
         }

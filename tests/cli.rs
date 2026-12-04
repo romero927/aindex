@@ -172,3 +172,22 @@ fn functions_passed_as_values_are_references() {
         "app.js (2): 2 3\n"
     );
 }
+
+#[test]
+fn alias_uses_report_the_alias_token() {
+    let dir = git_repo();
+    let p = dir.path();
+    fs::write(p.join("Comp.jsx"), "export const Header = () => <div />;\n").unwrap();
+    fs::write(
+        p.join("Page.jsx"),
+        "import { Header as H2 } from './Comp';\nexport const Page = () => <div><Header /><H2 /></div>;\n",
+    )
+    .unwrap();
+    let refs = aindex(p, &["refs", "Header"]);
+    assert!(refs.contains("  2:43 jsx H2 in Page |"), "{refs}");
+    assert!(refs.contains("  2:33 jsx in Page |"), "{refs}");
+    let json = aindex(p, &["--json", "refs", "Header"]);
+    assert!(json.contains("\"name\": \"H2\""), "{json}");
+    assert!(json.contains("\"alias_of\": \"Header\""), "{json}");
+    assert!(json.contains("\"code\""), "{json}");
+}

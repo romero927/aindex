@@ -31,6 +31,10 @@ pub struct Hit {
     /// (`db.update()` for `Service.update`), so it may belong to another type.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved: Option<bool>,
+    /// For a use of an import alias (`<H2 />` from `{ Header as H2 }`): the original name,
+    /// while `name` is the token actually there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias_of: Option<String>,
     #[serde(skip)]
     role: Option<Role>,
 }
@@ -47,6 +51,7 @@ impl Hit {
             within: None,
             code: None,
             resolved: None,
+            alias_of: None,
             role: Some(s.role),
         }
     }
@@ -73,6 +78,17 @@ pub fn annotate(idx: &Index, root: &Path, hits: &mut [Hit]) {
             text.get(a..b)
         });
         if let Some(line) = line {
+            // An alias use is indexed under the original name; report the token that's there.
+            if h.role == Some(Role::Ref) {
+                let at = line.get(h.col.saturating_sub(1)..).unwrap_or("");
+                let end = at
+                    .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                    .unwrap_or(at.len());
+                let token = &at[..end];
+                if !token.is_empty() && token != h.name && !at.starts_with("r#") {
+                    h.alias_of = Some(std::mem::replace(&mut h.name, token.to_string()));
+                }
+            }
             let line = line.trim();
             h.code = Some(if line.len() > MAX_CODE {
                 let cut = (0..=MAX_CODE)
