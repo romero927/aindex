@@ -95,6 +95,8 @@ pub struct ImpactArgs {
     /// When the root is a folder of git repos: diff only this one (a path under the root).
     /// By default every repo under it is diffed.
     repo: Option<String>,
+    /// List every unresolved (`?`) reference instead of a count per file (default false).
+    expand_unresolved: Option<bool>,
 }
 
 /// Saves run in the background; each carries a generation so an older snapshot never
@@ -685,7 +687,7 @@ impl Aindex {
     }
 
     #[tool(
-        description = "List definitions changed in the working tree since a git revision (default HEAD), each with every reference to it, the definition that reference sits in, and whether the diff also changed it. A `?` after a reference's line means its receiver's type is unknown, so it may not call this definition. When the root is a folder of git repos, every repo in it is diffed (or only `repo`). Use it to find callers that may need updating after an edit.",
+        description = "List definitions changed in the working tree since a git revision (default HEAD), each with every reference to it, the definition that reference sits in, and whether the diff also changed it. References whose receiver's type is unknown (so they may not call this definition) are counted per file in a note; pass `expand_unresolved` to list each one, marked `?`. When the root is a folder of git repos, every repo in it is diffed (or only `repo`). Use it to find callers that may need updating after an edit.",
         annotations(
             title = "Diff impact",
             read_only_hint = true,
@@ -701,7 +703,11 @@ impl Aindex {
         self.with_index(move |root, idx| {
             let rev = args.rev.as_deref().unwrap_or("HEAD");
             let (changed, notes) = impact::workspace_changes(root, rev, args.repo.as_deref())?;
-            let mut out = query::format_impact(&impact::impact(idx, root, &changed), rev);
+            let mut report = impact::impact(idx, root, &changed);
+            if !args.expand_unresolved.unwrap_or(false) {
+                impact::collapse_unresolved(&mut report);
+            }
+            let mut out = query::format_impact(&report, rev);
             for n in notes {
                 out.push_str(&format!("note: {n}\n"));
             }

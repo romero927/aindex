@@ -319,3 +319,55 @@ fn refuses_outside_a_repository() {
     );
     assert!(!dir.path().join(".aindex").exists());
 }
+
+/// Issue #20: `diff_impact` counts unresolved references per file unless asked to expand them.
+#[test]
+fn diff_impact_collapses_unresolved_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let git = |args: &[&str]| {
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@e",
+                    "-c",
+                    "commit.gpgsign=false"
+                ])
+                .args(args)
+                .current_dir(p)
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
+    git(&["init", "-q"]);
+    fs::write(
+        p.join("s.js"),
+        "class S {\n  go() {\n    return 1;\n  }\n}\nmodule.exports = { S };\n",
+    )
+    .unwrap();
+    fs::write(
+        p.join("u.js"),
+        "function f(x) {\n  x.go();\n  x.go();\n}\nmodule.exports = { f };\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "i"]);
+    fs::write(
+        p.join("s.js"),
+        "class S {\n  go() {\n    return 2;\n  }\n}\nmodule.exports = { S };\n",
+    )
+    .unwrap();
+    let mut s = Server::start(p);
+    let (out, err) = s.call("diff_impact", json!({}));
+    assert!(!err, "{out}");
+    assert!(
+        out.contains("note: 2 unresolved (?) in 1 file: u.js (2)"),
+        "{out}"
+    );
+    let (out, _) = s.call("diff_impact", json!({ "expand_unresolved": true }));
+    assert!(out.contains("u.js:2?") && out.contains("u.js:3?"), "{out}");
+}

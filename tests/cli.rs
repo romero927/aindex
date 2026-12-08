@@ -273,7 +273,7 @@ fn scoped_refs_follow_barrels_and_keep_unbound() {
     let brief = |q: &str| aindex(p, &["refs", "--brief", q]);
     assert_eq!(
         brief("cjs/client.js:Client"),
-        "cjs/client.js (1) [def cjs/client.js]: 2\nuse-cjs.js (2) [def cjs/client.js]: 1? 2\n"
+        "cjs/client.js (1) [def cjs/client.js]: 2\nuse-cjs.js (2) [def cjs/client.js]: 1 2\n"
     );
     assert_eq!(
         brief("esm/gadget.js:Gadget"),
@@ -639,4 +639,58 @@ fn block_local_definition_is_only_visible_in_its_block() {
         out.contains("outside the block declaring trip dropped"),
         "{out}"
     );
+}
+
+/// Issue #20: `--collapse-unresolved` lists resolved callers and counts `?` ones per file.
+#[test]
+fn impact_collapses_unresolved_callers() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    run(p, "git", &["init", "-q"]);
+    fs::create_dir_all(p.join("src/mods")).unwrap();
+    fs::write(
+        p.join("src/service.js"),
+        "class OrderService {\n  search(q) {\n    return [q];\n  }\n}\nmodule.exports = { OrderService };\n",
+    )
+    .unwrap();
+    fs::write(
+        p.join("src/caller.js"),
+        "const { OrderService } = require(\"./service\");\nconst svc = new OrderService();\nmodule.exports = { list: q => svc.search(q) };\n",
+    )
+    .unwrap();
+    for i in 1..=12 {
+        fs::write(
+            p.join(format!("src/mods/m{i:02}.js")),
+            format!("function h{i}(index, client) {{\n  return [index.search(1), client.search(2)];\n}}\nmodule.exports = {{ h{i} }};\n"),
+        )
+        .unwrap();
+    }
+    fs::write(p.join("src/mods/m01.js"), "function h(a) {\n  a.search(1);\n  a.search(2);\n  a.search(3);\n}\nmodule.exports = { h };\n").unwrap();
+    commit(p);
+    fs::write(
+        p.join("src/service.js"),
+        "class OrderService {\n  search(q) {\n    return [q, 1];\n  }\n}\nmodule.exports = { OrderService };\n",
+    )
+    .unwrap();
+    let out = aindex(p, &["impact", "--collapse-unresolved"]);
+    assert!(out.contains("method OrderService.search  (26 refs, 26 not in diff)\n    src/caller.js:3  in list\n    note: 25 unresolved (?) in 12 files: src/mods/m01.js (3), src/mods/m02.js (2),"), "{out}");
+    assert!(
+        out.contains("src/mods/m10.js (2), and 2 more files\n"),
+        "{out}"
+    );
+    // The destructured require names the defining file: resolved.
+    assert!(
+        out.contains("    src/caller.js:1  in <top level>\n"),
+        "{out}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&aindex(p, &["--json", "impact", "--collapse-unresolved"])).unwrap();
+    let m = &json[1];
+    assert_eq!(m["callers"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        m["unresolved"][0],
+        serde_json::json!({"path": "src/mods/m01.js", "lines": [2, 3, 4]})
+    );
+    // Without the flag every row is listed.
+    assert_eq!(aindex(p, &["impact"]).matches("?  in").count(), 25);
 }

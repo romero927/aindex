@@ -415,6 +415,10 @@ fn bind_defs(r: &Resolve, hits: &mut [Hit], homes: &[&str], members_only: bool) 
                 }))
             };
             for h in group.iter_mut().filter(|h| !h.member) {
+                // `const { X } = require('./x')` names the defining file: not a guess.
+                if homes.contains(&bound.as_str()) && h.resolved == Some(false) {
+                    h.resolved = Some(true);
+                }
                 h.def = Some(bound.clone());
             }
         }
@@ -1153,9 +1157,10 @@ pub fn format_impact(report: &[Impacted], rev: &str) -> String {
     if report.is_empty() {
         return format!("no indexed definitions changed since {rev}\n");
     }
+    /// Files named in a collapsed `?` note before "and K more files".
+    const MAX_FILES: usize = 10;
     let mut out = String::new();
     for d in report {
-        let untouched = d.callers.iter().filter(|c| !c.changed).count();
         let _ = writeln!(
             out,
             "{}:{}  {} {}  ({} refs, {} not in diff)",
@@ -1163,8 +1168,8 @@ pub fn format_impact(report: &[Impacted], rev: &str) -> String {
             d.line,
             d.kind,
             qualified(d.container.as_deref(), &d.name),
-            d.callers.len(),
-            untouched
+            d.refs(),
+            d.not_in_diff()
         );
         if let Some(n) = &d.note {
             let _ = writeln!(out, "    note: {n}");
@@ -1174,6 +1179,29 @@ pub fn format_impact(report: &[Impacted], rev: &str) -> String {
             let mark = if c.changed { " (changed)" } else { "" };
             let unsure = if c.resolved { "" } else { "?" };
             let _ = writeln!(out, "    {}:{}{unsure}  in {within}{mark}", c.path, c.line);
+        }
+        if !d.unresolved.is_empty() {
+            let mut files: Vec<_> = d.unresolved.iter().collect();
+            files.sort_by_key(|u| std::cmp::Reverse(u.lines.len()));
+            let total: usize = files.iter().map(|u| u.lines.len()).sum();
+            let shown: Vec<String> = files
+                .iter()
+                .take(MAX_FILES)
+                .map(|u| format!("{} ({})", u.path, u.lines.len()))
+                .collect();
+            let more = files.len().saturating_sub(MAX_FILES);
+            let _ = writeln!(
+                out,
+                "    note: {total} unresolved (?) in {} file{}: {}{}",
+                files.len(),
+                if files.len() == 1 { "" } else { "s" },
+                shown.join(", "),
+                if more > 0 {
+                    format!(", and {more} more file{}", if more == 1 { "" } else { "s" })
+                } else {
+                    String::new()
+                }
+            );
         }
     }
     out

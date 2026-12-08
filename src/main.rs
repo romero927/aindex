@@ -62,6 +62,10 @@ enum Cmd {
         /// root). By default every repo under it is diffed.
         #[arg(long)]
         repo: Option<String>,
+        /// List only resolved references; count the unresolved (`?`) ones per file in a note
+        /// (`unresolved` in --json).
+        #[arg(long)]
+        collapse_unresolved: bool,
     },
     /// Run as an MCP server over stdio, exposing the queries above as tools.
     Serve,
@@ -168,7 +172,11 @@ fn main() -> Result<()> {
             query::annotate(&idx, &root, &mut hits);
             print_hits(cli.json, &hits, &problems)?;
         }
-        Cmd::Impact { rev, repo } => {
+        Cmd::Impact {
+            rev,
+            repo,
+            collapse_unresolved,
+        } => {
             let (idx, problems) = query::fresh_index(&root)?;
             if let Some(note) = problems.summary() {
                 eprintln!("note: {note}");
@@ -177,7 +185,10 @@ fn main() -> Result<()> {
             for n in &notes {
                 eprintln!("note: {n}");
             }
-            let report = impact::impact(&idx, &root, &changed);
+            let mut report = impact::impact(&idx, &root, &changed);
+            if collapse_unresolved {
+                impact::collapse_unresolved(&mut report);
+            }
             if cli.json {
                 print_json(&report)?;
             } else {

@@ -36,6 +36,60 @@ pub struct Impacted {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     pub callers: Vec<Caller>,
+    /// With [`collapse_unresolved`]: the `?` references, by file, instead of in `callers`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unresolved: Vec<Unresolved>,
+}
+
+/// The unresolved (`?`) references in one file, collapsed out of [`Impacted::callers`].
+#[derive(Debug, Serialize)]
+pub struct Unresolved {
+    pub path: String,
+    pub lines: Vec<usize>,
+    /// How many of `lines` the diff also touched.
+    #[serde(skip)]
+    pub changed: usize,
+}
+
+impl Impacted {
+    /// All references, listed or collapsed.
+    pub fn refs(&self) -> usize {
+        self.callers.len() + self.unresolved.iter().map(|u| u.lines.len()).sum::<usize>()
+    }
+
+    /// References the diff did not touch.
+    pub fn not_in_diff(&self) -> usize {
+        self.callers.iter().filter(|c| !c.changed).count()
+            + self
+                .unresolved
+                .iter()
+                .map(|u| u.lines.len() - u.changed)
+                .sum::<usize>()
+    }
+}
+
+/// Moves each definition's unresolved (`?`) callers into per-file counts, keeping resolved
+/// ones listed: for a common method name they are most of the output.
+pub fn collapse_unresolved(report: &mut [Impacted]) {
+    for d in report {
+        let (keep, unsure): (Vec<_>, Vec<_>) = std::mem::take(&mut d.callers)
+            .into_iter()
+            .partition(|c| c.resolved);
+        d.callers = keep;
+        for c in unsure {
+            match d.unresolved.last_mut().filter(|u| u.path == c.path) {
+                Some(u) => {
+                    u.lines.push(c.line);
+                    u.changed += c.changed as usize;
+                }
+                None => d.unresolved.push(Unresolved {
+                    path: c.path,
+                    lines: vec![c.line],
+                    changed: c.changed as usize,
+                }),
+            }
+        }
+    }
 }
 
 /// What a diff changed in one file (working-tree line numbers).
@@ -347,6 +401,7 @@ pub fn impact(idx: &Index, root: &Path, changed: &Changes) -> Vec<Impacted> {
                 line: def.line,
                 note,
                 callers,
+                unresolved: Vec::new(),
             });
         }
     }
