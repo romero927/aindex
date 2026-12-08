@@ -268,9 +268,29 @@ pub(crate) fn scope_refs(
         && is_module(scope, &text)
         && !exports_name(&text, name)
     {
+        // Member accesses (`api.list()`) can't reach it either, unless the file hands it out
+        // as a value (`const api = { list }`) or it is a method (of a class or an object
+        // literal: nested in another definition).
+        let file = &idx.files[scope];
+        let nested = |d: &Sym| {
+            d.container.is_some()
+                || file.definitions().any(|o| {
+                    (o.line, o.col) != (d.line, d.col)
+                        && o.start_line <= d.start_line
+                        && d.end_line <= o.end_line
+                        && (o.start_line, o.start_col) <= (d.start_line, d.start_col)
+                        && (d.end_line, d.end_col) <= (o.end_line, o.end_col)
+                })
+        };
+        let escapes = idx
+            .named(name)
+            .any(|(p, s)| p == scope && (s.role == Role::Def && nested(&s) || s.kind == "value"));
         let n = hits.len();
         hits.retain(|h| {
-            h.path == scope || !is_js(&h.path) || h.member || h.def.as_deref() == Some(scope)
+            h.path == scope
+                || !is_js(&h.path)
+                || (h.member && escapes)
+                || h.def.as_deref() == Some(scope)
         });
         local = n - hits.len();
     }
@@ -373,13 +393,38 @@ fn bind_defs(r: &Resolve, hits: &mut [Hit], homes: &[&str], members_only: bool) 
             }
             let bound = seen
                 .entry(q.to_string())
-                .or_insert_with(|| namespace_spec(&text, q).map(|s| to_home(Some(s))))
+                .or_insert_with(|| {
+                    namespace_spec(&text, q).map(|(spec, prop)| match prop {
+                        None => to_home(Some(spec)),
+                        // A member of one export: known only when that file defines it.
+                        Some(p) => match r.module(&path, &spec) {
+                            Module::File(f)
+                                if r.idx.files.get(&f).is_some_and(|ff| {
+                                    ff.definitions()
+                                        .any(|d| d.name == p && d.container.is_none())
+                                }) =>
+                            {
+                                format!("{f}:{p}")
+                            }
+                            Module::External => "external".into(),
+                            _ => "?".into(),
+                        },
+                    })
+                })
                 .clone();
-            if let Some(d) = bound {
-                if homes.contains(&d.as_str()) {
-                    h.resolved = Some(true);
+            match bound {
+                Some(d) => {
+                    if homes.contains(&d.as_str()) {
+                        h.resolved = Some(true);
+                    }
+                    h.def = Some(d);
                 }
-                h.def = Some(d);
+                // Not bound, though kept as if resolved (its receiver is named like a
+                // defining file): it may belong to another definition.
+                None if !members_only && !own && h.resolved != Some(false) => {
+                    h.def = Some("?".into());
+                }
+                None => {}
             }
         }
     }
@@ -415,10 +460,25 @@ fn word_at<'t>(text: &'t str, word: &'t str) -> impl Iterator<Item = usize> + 't
     })
 }
 
-/// The module `q` names in `text` when it is bound to a whole module: `const q =
-/// require('m')`, TS `import q = require('m')`, `import * as q from 'm'` or a default
-/// import `import q from 'm'`.
-fn namespace_spec(text: &str, q: &str) -> Option<String> {
+/// `= require('m')` at the start of `rest` (after a declared name or pattern): `m`, when the
+/// value is the module itself, not `require('m').sub` or `require('m')(opts)`.
+fn require_call(rest: &str) -> Option<&str> {
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let rest = rest.strip_prefix("require(")?.trim_start();
+    let quote = rest
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '\'' | '"' | '`'))?;
+    let (spec, tail) = rest[1..].split_once(quote)?;
+    let tail = tail.trim_start().strip_prefix(')')?.trim_start();
+    (tail.is_empty() || tail.starts_with([';', ',', '\n'])).then_some(spec)
+}
+
+/// What `q` is bound to in `text`, when it is a module or one of its exports: `const q =
+/// require('m')`, TS `import q = require('m')`, `import * as q from 'm'` or a default import
+/// `import q from 'm'` give `('m', None)`; `const { p: q } = require('m')` and `const { q } =
+/// require('m')` give `('m', Some(p))`, the export `q` stands for.
+fn namespace_spec(text: &str, q: &str) -> Option<(String, Option<String>)> {
     for i in word_at(text, q) {
         let before = text[..i].trim_end();
         let after = text[i + q.len()..].trim_start();
@@ -427,26 +487,9 @@ fn namespace_spec(text: &str, q: &str) -> Option<String> {
                 .strip_suffix(k)
                 .is_some_and(|b| !b.ends_with(is_ident_char))
         });
-        if declared && let Some(rest) = after.strip_prefix('=') {
-            let rest = rest.trim_start();
-            let Some(rest) = rest.strip_prefix("require(") else {
-                continue;
-            };
-            let rest = rest.trim_start();
-            let Some(quote) = rest
-                .chars()
-                .next()
-                .filter(|c| matches!(c, '\'' | '"' | '`'))
-            else {
-                continue;
-            };
-            let Some((spec, tail)) = rest[1..].split_once(quote) else {
-                continue;
-            };
-            // `require('m')` itself, not `require('m').sub` or `require('m')(opts)`.
-            let tail = tail.trim_start().strip_prefix(')').map(str::trim_start);
-            if tail.is_some_and(|t| t.is_empty() || t.starts_with([';', ',', '\n'])) {
-                return Some(spec.to_string());
+        if declared && after.starts_with('=') {
+            if let Some(spec) = require_call(after) {
+                return Some((spec.to_string(), None));
             }
             continue;
         }
@@ -458,7 +501,37 @@ fn namespace_spec(text: &str, q: &str) -> Option<String> {
             .is_some_and(|b| !b.ends_with(is_ident_char))
             && (after.starts_with("from") || after.starts_with(','));
         if star || default {
-            return import_spec_at(text, i);
+            return import_spec_at(text, i).map(|s| (s, None));
+        }
+        // In a destructuring pattern: `{ p: q }` or `{ a, q }`, the pattern declared and
+        // assigned a require.
+        let prop = if let Some(b) = before.strip_suffix(':') {
+            let b = b.trim_end();
+            let start = b.rfind(|c: char| !is_ident_char(c)).map_or(0, |j| j + 1);
+            &b[start..]
+        } else if before.ends_with(['{', ',']) {
+            q
+        } else {
+            continue;
+        };
+        if prop.is_empty() || !after.starts_with([',', '}', '=']) {
+            continue;
+        }
+        let Some(open) = before.rfind('{').filter(|&o| !before[o..].contains('}')) else {
+            continue;
+        };
+        let decl = before[..open].trim_end();
+        if !["const", "let", "var"].iter().any(|k| {
+            decl.strip_suffix(k)
+                .is_some_and(|b| !b.ends_with(is_ident_char))
+        }) {
+            continue;
+        }
+        let Some(close) = after.find('}') else {
+            continue;
+        };
+        if let Some(spec) = require_call(after[close + 1..].trim_start()) {
+            return Some((spec.to_string(), Some(prop.to_string())));
         }
     }
     None
@@ -1070,14 +1143,19 @@ mod tests {
 
     #[test]
     fn namespace_bindings() {
-        let t = "const a = require('./a');\nlet b = require(\"./b\").sub;\nimport * as c from './c';\nimport d, { x } from './d';\nimport e = require('./e');\nconst f = g(require('./f'));\n";
-        assert_eq!(namespace_spec(t, "a").as_deref(), Some("./a"));
-        assert_eq!(namespace_spec(t, "b"), None);
-        assert_eq!(namespace_spec(t, "c").as_deref(), Some("./c"));
-        assert_eq!(namespace_spec(t, "d").as_deref(), Some("./d"));
-        assert_eq!(namespace_spec(t, "e").as_deref(), Some("./e"));
-        assert_eq!(namespace_spec(t, "f"), None);
-        assert_eq!(namespace_spec(t, "x"), None);
+        let t = "const a = require('./a');\nlet b = require(\"./b\").sub;\nimport * as c from './c';\nimport d, { x } from './d';\nimport e = require('./e');\nconst f = g(require('./f'));\nconst { p: h, k } = require('./h');\nconst { m: n } = obj;\n";
+        let ns = |q| namespace_spec(t, q);
+        let m = |s: &str| Some((s.to_string(), None));
+        assert_eq!(ns("a"), m("./a"));
+        assert_eq!(ns("b"), None);
+        assert_eq!(ns("c"), m("./c"));
+        assert_eq!(ns("d"), m("./d"));
+        assert_eq!(ns("e"), m("./e"));
+        assert_eq!(ns("f"), None);
+        assert_eq!(ns("x"), None);
+        assert_eq!(ns("h"), Some(("./h".into(), Some("p".into()))));
+        assert_eq!(ns("k"), Some(("./h".into(), Some("k".into()))));
+        assert_eq!(ns("n"), None);
         assert!(receiver_is("a.run()", 2, "a"));
         assert!(receiver_is("a?.run()", 3, "a"));
         assert!(!receiver_is("o.a.run()", 4, "a"));

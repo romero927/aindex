@@ -29,3 +29,10 @@
 ; A capitalized object used as a namespace or class (issue #4): `Card` in `Card.Body({})`,
 ; `Widget.create()`. Lowercase objects (`console.log`, `x.y`) are left out to keep the index small.
 (member_expression object: (identifier) @name (#match? @name "^[A-Z]")) @reference.object
+; Top-level variables (issue #18): `const search = { ... }`, `export const LIMIT = 10`, so a
+; file's own `module.exports = { search }` binds to it. Function values are already tagged as
+; functions by the upstream query, which wins; `const x = require('y')` is an import, not a
+; definition.
+(program (lexical_declaration (variable_declarator name: (identifier) @name value: (_)) @definition.constant) (#not-match? @definition.constant "^[\\w$]+\\s*=\\s*require\\s*\\("))
+(program (variable_declaration (variable_declarator name: (identifier) @name value: (_)) @definition.constant) (#not-match? @definition.constant "^[\\w$]+\\s*=\\s*require\\s*\\("))
+(program (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @name value: (_)) @definition.constant)) (#not-match? @definition.constant "^[\\w$]+\\s*=\\s*require\\s*\\("))

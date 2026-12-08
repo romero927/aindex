@@ -384,6 +384,8 @@ fn impact_is_span_granular_and_marks_unknown_receivers() {
     assert!(out.contains("method debug"), "{out}");
     assert!(out.contains("svc.js:2?  in Svc.a"), "{out}");
     assert!(!out.contains("info") && !out.contains("error"), "{out}");
+    // The object holding it changed too (a top-level constant since #18).
+    assert!(out.contains("constant logger"), "{out}");
 }
 
 /// Issue #11: a root that is a folder of git repos diffs each repo under it.
@@ -523,4 +525,78 @@ fn impact_and_scoped_refs_bind_commonjs_and_file_locals() {
         !out.contains("src/b/") && !out.contains("b.test.js:"),
         "{out}"
     );
+}
+
+/// Issues #16, #17, #18: member calls for a file-local definition, rename-destructured
+/// requires, and top-level variables as definitions.
+#[test]
+fn locals_destructured_requires_and_top_level_variables() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    run(p, "git", &["init", "-q"]);
+    for d in ["src/a", "src/b", "test"] {
+        fs::create_dir_all(p.join(d)).unwrap();
+    }
+    let files = [
+        (
+            "src/a/controller.js",
+            "function search(req) {\n  return [req];\n}\n\nmodule.exports = { search };\n",
+        ),
+        (
+            "src/b/controller.js",
+            "const bController = {\n  search(req) {\n    return [];\n  }\n};\n\nmodule.exports = { bController };\n",
+        ),
+        (
+            "src/b/index.js",
+            "const { bController: controller } = require(\"./controller\");\nmodule.exports = { list: controller.search };\n",
+        ),
+        (
+            "src/b/schema.js",
+            "const search = { type: \"object\" };\n\nmodule.exports = { search };\n",
+        ),
+        (
+            "test/a.test.js",
+            "function list(q) {\n  return [q];\n}\ntest(\"a\", () => list(1));\n",
+        ),
+        (
+            "test/b.test.js",
+            "const api = { list: q => [q] };\ntest(\"b\", () => api.list(2));\n",
+        ),
+        (
+            "src/b/service.js",
+            "function run(svc) {\n  return svc.list(3);\n}\nmodule.exports = { run };\n",
+        ),
+        ("package.json", "{\"name\":\"repro\"}\n"),
+    ];
+    for (f, t) in files {
+        fs::write(p.join(f), t).unwrap();
+    }
+    commit(p);
+    fs::write(p.join(files[0].0), files[0].1.replace("[req]", "[req, 1]")).unwrap();
+    fs::write(p.join(files[4].0), files[4].1.replace("[q];", "[q, 1];")).unwrap();
+
+    // #18: the top-level `const search` is a definition its own export binds to.
+    let out = aindex(p, &["refs", "src/b/schema.js:search"]);
+    assert!(
+        out.starts_with("src/b/schema.js [def src/b/schema.js]\n  3:20 value"),
+        "{out}"
+    );
+    // #17: `controller` is `bController` from b/controller.js.
+    let out = aindex(p, &["refs", "search"]);
+    assert!(
+        out.contains("src/b/index.js [def src/b/controller.js:bController]"),
+        "{out}"
+    );
+    let out = aindex(p, &["refs", "src/a/controller.js:search"]);
+    assert!(!out.contains("src/b/"), "{out}");
+    // #16: `api.list()` and `svc.list()` can't reach a.test.js's unexported `list`.
+    let out = aindex(p, &["refs", "test/a.test.js:list"]);
+    assert!(
+        !out.contains("b.test.js") && !out.contains("service.js"),
+        "{out}"
+    );
+    let out = aindex(p, &["impact"]);
+    assert!(out.contains("function search  (1 refs"), "{out}");
+    assert!(out.contains("function list  (1 refs"), "{out}");
+    assert!(out.contains("2 in other files dropped"), "{out}");
 }

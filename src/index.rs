@@ -13,7 +13,7 @@ use tree_sitter_tags::TagsContext;
 
 use crate::lang::{self, Lang};
 
-const INDEX_VERSION: u32 = 4;
+const INDEX_VERSION: u32 = 5;
 pub const INDEX_DIR: &str = ".aindex";
 
 /// The files git would see, less what `.ignore` files leave out: `.gitignore` and `.ignore`
