@@ -701,7 +701,7 @@ impl Aindex {
         self.with_index(move |root, idx| {
             let rev = args.rev.as_deref().unwrap_or("HEAD");
             let (changed, notes) = impact::workspace_changes(root, rev, args.repo.as_deref())?;
-            let mut out = query::format_impact(&impact::impact(idx, &changed), rev);
+            let mut out = query::format_impact(&impact::impact(idx, root, &changed), rev);
             for n in notes {
                 out.push_str(&format!("note: {n}\n"));
             }

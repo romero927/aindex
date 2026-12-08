@@ -177,7 +177,7 @@ fn main() -> Result<()> {
             for n in &notes {
                 eprintln!("note: {n}");
             }
-            let report = impact::impact(&idx, &changed);
+            let report = impact::impact(&idx, &root, &changed);
             if cli.json {
                 print_json(&report)?;
             } else {

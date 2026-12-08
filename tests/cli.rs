@@ -442,3 +442,85 @@ fn ignore_files_apply_outside_git() {
         "keep/a.js:1:17  function  used  | export function used() {}"
     );
 }
+
+/// Issues #13, #14, #15: CommonJS repo with two `search` definitions and two test-local `run`s.
+#[test]
+fn impact_and_scoped_refs_bind_commonjs_and_file_locals() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    run(p, "git", &["init", "-q"]);
+    for d in ["src/a", "src/b", "test"] {
+        fs::create_dir_all(p.join(d)).unwrap();
+    }
+    let files = [
+        (
+            "src/a/controller.js",
+            "function search(req) {\n  return [req];\n}\n\nfunction helper(x) {\n  return x;\n}\n\nmodule.exports = { search, helper };\n",
+        ),
+        (
+            "src/b/controller.js",
+            "function search(req) {\n  return [];\n}\n\nmodule.exports = { search };\n",
+        ),
+        (
+            "src/a/index.js",
+            "const controller = require(\"./controller\");\nmodule.exports = { list: controller.search };\n",
+        ),
+        (
+            "src/b/index.js",
+            "const controller = require(\"./controller\");\nmodule.exports = { list: controller.search };\n",
+        ),
+        (
+            "src/a/v2.js",
+            "const controllerV1 = require(\"./controller\");\nfunction listV2(req) {\n  return controllerV1.helper(controllerV1.search(req));\n}\nmodule.exports = { listV2 };\n",
+        ),
+        (
+            "src/a/esm.mjs",
+            "import * as ctl from './controller.js';\nctl.search(1);\nother.ctl.search(2);\n",
+        ),
+        (
+            "test/a.test.js",
+            "function run(x) {\n  return x;\n}\ntest(\"a\", () => run(1));\n",
+        ),
+        (
+            "test/b.test.js",
+            "function run(y) {\n  return y * 2;\n}\ntest(\"b1\", () => run(1));\ntest(\"b2\", () => run(2));\n",
+        ),
+        ("test/c.test.js", "test(\"c\", () => run(5));\n"),
+        ("package.json", "{\"name\":\"repro\"}\n"),
+    ];
+    for (f, t) in files {
+        fs::write(p.join(f), t).unwrap();
+    }
+    commit(p);
+    fs::write(p.join(files[0].0), files[0].1.replace("[req]", "[req, 1]")).unwrap();
+    fs::write(
+        p.join(files[6].0),
+        files[6].1.replace("return x;", "return x + 1;"),
+    )
+    .unwrap();
+
+    // #15: `controllerV1.search()` is bound to a/controller.js; b's `controller.search` to b.
+    let out = aindex(p, &["refs", "src/a/controller.js:search"]);
+    assert!(out.contains("3:43 call in listV2"), "{out}");
+    assert!(
+        out.contains("2:5 call [def src/a/controller.js] |"),
+        "{out}"
+    );
+    assert!(!out.contains("src/b/"), "{out}");
+    // Unscoped with one definition: still resolved through the require.
+    let out = aindex(p, &["refs", "helper"]);
+    assert!(out.contains("3:23 call in listV2"), "{out}");
+    // #14: c.test.js's global `run()` is not a.test.js's file-local one.
+    let out = aindex(p, &["refs", "test/a.test.js:run"]);
+    assert!(!out.contains("c.test.js"), "{out}");
+    // #13: impact keeps only what the scoped refs keep.
+    let out = aindex(p, &["impact"]);
+    assert!(out.contains("function search  (5 refs"), "{out}");
+    assert!(out.contains("src/a/v2.js:3  in listV2"), "{out}");
+    assert!(out.contains("function run  (1 refs"), "{out}");
+    assert!(out.contains("test/a.test.js does not export run"), "{out}");
+    assert!(
+        !out.contains("src/b/") && !out.contains("b.test.js:"),
+        "{out}"
+    );
+}

@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::index::{Index, Role, Sym};
-use crate::query::qualified;
+use crate::query::{Hit, Resolve, is_js, qualified, scope_refs};
 use crate::resolve::{Resolver, Targets};
 
 #[derive(Debug, Serialize)]
@@ -32,6 +32,9 @@ pub struct Impacted {
     pub container: Option<String>,
     pub kind: String,
     pub line: usize,
+    /// What binding the references to this definition dropped (JS/TS), as in `refs FILE:NAME`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub callers: Vec<Caller>,
 }
 
@@ -291,8 +294,9 @@ pub fn enclosing_def<'a>(idx: &'a Index, path: &str, line: usize) -> Option<Sym<
         .min_by_key(|s| s.end_line - s.start_line)
 }
 
-pub fn impact(idx: &Index, changed: &Changes) -> Vec<Impacted> {
+pub fn impact(idx: &Index, root: &Path, changed: &Changes) -> Vec<Impacted> {
     let resolver = Resolver::new(idx);
+    let resolve = Resolve::new(idx, root);
     let mut result = Vec::new();
     for (path, changes) in changed {
         let Some(file) = idx.files.get(path) else {
@@ -308,7 +312,7 @@ pub fn impact(idx: &Index, changed: &Changes) -> Vec<Impacted> {
             if target.is_none() {
                 targets.add_home(path);
             }
-            let callers = idx
+            let mut hits: Vec<Hit> = idx
                 .named(def.name)
                 .filter(|(_, s)| s.role == Role::Ref)
                 .filter(|(p, s)| resolver.may_target(p, s, target))
@@ -316,12 +320,23 @@ pub fn impact(idx: &Index, changed: &Changes) -> Vec<Impacted> {
                 .filter(|(p, s)| {
                     !(*p == path && def.start_line <= s.line && s.line <= def.end_line)
                 })
-                .map(|(p, s)| Caller {
-                    path: p.to_string(),
-                    line: s.line,
-                    within: enclosing_def(idx, p, s.line).map(|d| qualified(d.container, d.name)),
-                    changed: changed.get(p).is_some_and(|c| c.lines.contains(&s.line)),
-                    resolved: resolver.resolves(p, &s, &targets),
+                .map(|(p, s)| Hit::reference(p, &s, Some(resolver.resolves(p, &s, &targets))))
+                .collect();
+            // A free JS/TS definition: keep what `refs FILE:NAME` keeps.
+            let note = (def.container.is_none() && is_js(path))
+                .then(|| scope_refs(idx, &resolve, def.name, Some(path), &mut hits))
+                .flatten();
+            let callers = hits
+                .into_iter()
+                .map(|h| Caller {
+                    within: enclosing_def(idx, &h.path, h.line)
+                        .map(|d| qualified(d.container, d.name)),
+                    changed: changed
+                        .get(&h.path)
+                        .is_some_and(|c| c.lines.contains(&h.line)),
+                    resolved: h.resolved != Some(false),
+                    line: h.line,
+                    path: h.path,
                 })
                 .collect();
             result.push(Impacted {
@@ -330,6 +345,7 @@ pub fn impact(idx: &Index, changed: &Changes) -> Vec<Impacted> {
                 container: def.container.map(str::to_string),
                 kind: def.kind.to_string(),
                 line: def.line,
+                note,
                 callers,
             });
         }

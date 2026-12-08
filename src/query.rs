@@ -41,9 +41,13 @@ pub struct Hit {
     /// for member accesses (`x.name()`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub def: Option<String>,
-    /// A member access (`x.name`), which an import binding says nothing about.
+    /// A member access (`x.name`), which an import binding says nothing about unless `x`
+    /// is a namespace (`const x = require('./m')`).
     #[serde(skip)]
     member: bool,
+    /// For a member access, its receiver (`x` in `x.name`).
+    #[serde(skip)]
+    qualifier: Option<String>,
     #[serde(skip)]
     role: Option<Role>,
 }
@@ -63,8 +67,22 @@ impl Hit {
             alias_of: None,
             def: None,
             member: false,
+            qualifier: None,
             role: Some(s.role),
         }
+    }
+
+    /// A reference, with whether it is a member access and whether `resolved` holds.
+    pub(crate) fn reference(path: &str, s: &Sym, resolved: Option<bool>) -> Self {
+        let mut h = Hit::new(path, s);
+        h.member = s
+            .qualifier
+            .is_some_and(|q| !q.is_empty() && q != DESTRUCTURED);
+        if h.member {
+            h.qualifier = s.qualifier.map(str::to_string);
+        }
+        h.resolved = resolved;
+        h
     }
 }
 
@@ -174,14 +192,13 @@ pub fn refs(idx: &Index, name: &str) -> Vec<Hit> {
         .filter(|(_, s)| s.role == Role::Ref)
         // No known definition (e.g. a library function): nothing to narrow by.
         .filter(|(p, s)| targets.is_empty() || resolver.may_target_any(p, s, &targets))
+        // No definition to resolve against (a library function): not marked either way.
         .map(|(p, s)| {
-            let mut h = Hit::new(p, &s);
-            h.member = s
-                .qualifier
-                .is_some_and(|q| !q.is_empty() && q != DESTRUCTURED);
-            // No definition to resolve against (a library function): not marked either way.
-            h.resolved = (!targets.is_empty()).then(|| resolver.resolves(p, &s, &targets));
-            h
+            Hit::reference(
+                p,
+                &s,
+                (!targets.is_empty()).then(|| resolver.resolves(p, &s, &targets)),
+            )
         })
         .collect()
 }
@@ -207,18 +224,36 @@ pub fn find_refs(idx: &Index, root: &Path, query: &str) -> (Vec<Hit>, Option<Str
     {
         return (Vec::new(), Some(format!("{f} does not define {name}")));
     }
+    let note = scope_refs(idx, &Resolve::new(idx, root), name, scope, &mut hits);
+    (hits, note)
+}
+
+/// Binds JS/TS `hits` (references to `name`, grouped by file) to the definitions of `name`
+/// and, for a `scope` file that defines it, keeps only those that may reach that one.
+/// Returns a note on what the scope dropped, if anything.
+pub(crate) fn scope_refs(
+    idx: &Index,
+    r: &Resolve,
+    name: &str,
+    scope: Option<&str>,
+    hits: &mut Vec<Hit>,
+) -> Option<String> {
     let homes: Vec<&str> = idx
         .named(name)
         .filter(|(p, s)| s.role == Role::Def && s.container.is_none() && is_js(p))
         .map(|(p, _)| p)
         .collect();
     if homes.len() < 2 && scope.is_none() {
-        return (hits, None);
+        // Nothing to choose between, but `ns.name()` through `const ns = require(...)` of
+        // the one defining file is known to reach it.
+        if homes.len() == 1 && hits.iter().any(|h| h.member && h.resolved == Some(false)) {
+            bind_defs(r, hits, &homes, true);
+            hits.iter_mut().for_each(|h| h.def = None);
+        }
+        return None;
     }
-    bind_defs(&Resolve::new(idx, root), &mut hits, &homes);
-    let Some(scope) = scope else {
-        return (hits, None);
-    };
+    bind_defs(r, hits, &homes, false);
+    let scope = scope?;
     let before = hits.len();
     let external = hits
         .iter()
@@ -226,6 +261,19 @@ pub fn find_refs(idx: &Index, root: &Path, query: &str) -> (Vec<Hit>, Option<Str
         .count();
     hits.retain(|h| h.def.as_deref().is_none_or(|d| d == scope || d == "?"));
     let dropped = before - hits.len() - external;
+    // A definition its module doesn't export can't be reached by name from another file.
+    let mut local = 0;
+    if is_js(scope)
+        && let Ok(text) = std::fs::read_to_string(r.root.join(scope))
+        && is_module(scope, &text)
+        && !exports_name(&text, name)
+    {
+        let n = hits.len();
+        hits.retain(|h| {
+            h.path == scope || !is_js(&h.path) || h.member || h.def.as_deref() == Some(scope)
+        });
+        local = n - hits.len();
+    }
     let unbound = hits
         .iter()
         .filter(|h| h.def.as_deref() == Some("?"))
@@ -239,15 +287,20 @@ pub fn find_refs(idx: &Index, root: &Path, query: &str) -> (Vec<Hit>, Option<Str
     if external > 0 {
         note.push(format!("{external} imported from packages dropped"));
     }
+    if local > 0 {
+        note.push(format!(
+            "{local} in other files dropped: {scope} does not export {name}"
+        ));
+    }
     if unbound > 0 && homes.len() > 1 {
         note.push(format!(
             "{unbound} kept marked [def ?]: not tied to one definition by an import, so they may belong to another"
         ));
     }
-    (hits, (!note.is_empty()).then(|| note.join("; ")))
+    (!note.is_empty()).then(|| note.join("; "))
 }
 
-fn is_js(path: &str) -> bool {
+pub(crate) fn is_js(path: &str) -> bool {
     const EXTS: [&str; 10] = [
         "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "vue", "svelte",
     ];
@@ -255,7 +308,11 @@ fn is_js(path: &str) -> bool {
         .is_some_and(|(_, e)| EXTS.contains(&e))
 }
 
-fn bind_defs(r: &Resolve, hits: &mut [Hit], homes: &[&str]) {
+/// Sets `def` on each JS/TS hit: the file of `homes` its import binds it to (or its own
+/// file). A member access `ns.name` is bound only through a namespace (`const ns =
+/// require('./m')`, `import * as ns`), and then counts as resolved when it reaches one of
+/// `homes`. `members_only`: bind just the unresolved member accesses.
+fn bind_defs(r: &Resolve, hits: &mut [Hit], homes: &[&str], members_only: bool) {
     let mut i = 0;
     while i < hits.len() {
         let path = hits[i].path.clone();
@@ -265,32 +322,216 @@ fn bind_defs(r: &Resolve, hits: &mut [Hit], homes: &[&str]) {
         if !is_js(&path) {
             continue;
         }
-        // The module this file imports the name from, found at its import or require.
-        let bound = if homes.contains(&path.as_str()) {
-            path.clone()
+        let own = homes.contains(&path.as_str());
+        let wants_members = group
+            .iter()
+            .any(|h| h.member && (!members_only || h.resolved == Some(false)));
+        if members_only && !wants_members {
+            continue;
+        }
+        let text = if !own || wants_members {
+            std::fs::read_to_string(r.root.join(&path)).ok()
         } else {
-            let spec = std::fs::read_to_string(r.root.join(&path))
-                .ok()
-                .and_then(|text| {
+            None
+        };
+        let to_home = |spec: Option<String>| match spec.map(|s| r.module(&path, &s)) {
+            Some(Module::File(f)) if homes.contains(&f.as_str()) => f,
+            Some(Module::File(f)) => through_barrel(r, &f, homes).unwrap_or_else(|| "?".into()),
+            Some(Module::External) => "external".into(),
+            _ => "?".into(),
+        };
+        if !members_only {
+            // The module this file imports the name from, found at its import or require.
+            let bound = if own {
+                path.clone()
+            } else {
+                to_home(text.as_deref().and_then(|text| {
                     group
                         .iter()
                         .filter(|h| matches!(h.kind.as_str(), "import" | "export" | "destructure"))
-                        .find_map(|h| import_spec(&text, h.line, h.col))
-                });
-            match spec.map(|s| r.module(&path, &s)) {
-                Some(Module::File(f)) if homes.contains(&f.as_str()) => f,
-                Some(Module::File(f)) => through_barrel(r, &f, homes).unwrap_or_else(|| "?".into()),
-                Some(Module::External) => "external".into(),
-                _ => "?".into(),
-            }
-        };
-        for h in group {
-            // A member access (`x.name()`) is not what an import binds: left unmarked.
-            if !h.member {
+                        .find_map(|h| import_spec(text, h.line, h.col))
+                }))
+            };
+            for h in group.iter_mut().filter(|h| !h.member) {
                 h.def = Some(bound.clone());
             }
         }
+        let Some(text) = text.filter(|_| wants_members) else {
+            continue;
+        };
+        let starts: Vec<usize> = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        let mut seen: HashMap<String, Option<String>> = HashMap::new();
+        for h in group.iter_mut().filter(|h| h.member) {
+            let Some(q) = h.qualifier.as_deref() else {
+                continue;
+            };
+            let at = starts.get(h.line - 1).map_or(0, |s| s + h.col - 1);
+            if !receiver_is(&text, at, q) {
+                continue;
+            }
+            let bound = seen
+                .entry(q.to_string())
+                .or_insert_with(|| namespace_spec(&text, q).map(|s| to_home(Some(s))))
+                .clone();
+            if let Some(d) = bound {
+                if homes.contains(&d.as_str()) {
+                    h.resolved = Some(true);
+                }
+                h.def = Some(d);
+            }
+        }
     }
+}
+
+/// Whether the member access at byte `at` of `text` is on the plain identifier `q`
+/// (`q.name`, `q?.name`), not on `a.q`.
+fn receiver_is(text: &str, at: usize, q: &str) -> bool {
+    let Some(before) = text.get(..at) else {
+        return false;
+    };
+    let before = before.trim_end();
+    let Some(before) = before
+        .strip_suffix("?.")
+        .or_else(|| before.strip_suffix('.'))
+    else {
+        return false;
+    };
+    before
+        .trim_end()
+        .strip_suffix(q)
+        .is_some_and(|b| !b.ends_with(|c: char| is_ident_char(c) || c == '.'))
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Byte offsets of `word` in `text` as a whole identifier.
+fn word_at<'t>(text: &'t str, word: &'t str) -> impl Iterator<Item = usize> + 't {
+    text.match_indices(word).map(|(i, _)| i).filter(move |&i| {
+        !text[..i].ends_with(is_ident_char) && !text[i + word.len()..].starts_with(is_ident_char)
+    })
+}
+
+/// The module `q` names in `text` when it is bound to a whole module: `const q =
+/// require('m')`, TS `import q = require('m')`, `import * as q from 'm'` or a default
+/// import `import q from 'm'`.
+fn namespace_spec(text: &str, q: &str) -> Option<String> {
+    for i in word_at(text, q) {
+        let before = text[..i].trim_end();
+        let after = text[i + q.len()..].trim_start();
+        let declared = ["const", "let", "var", "import"].iter().any(|k| {
+            before
+                .strip_suffix(k)
+                .is_some_and(|b| !b.ends_with(is_ident_char))
+        });
+        if declared && let Some(rest) = after.strip_prefix('=') {
+            let rest = rest.trim_start();
+            let Some(rest) = rest.strip_prefix("require(") else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let Some(quote) = rest
+                .chars()
+                .next()
+                .filter(|c| matches!(c, '\'' | '"' | '`'))
+            else {
+                continue;
+            };
+            let Some((spec, tail)) = rest[1..].split_once(quote) else {
+                continue;
+            };
+            // `require('m')` itself, not `require('m').sub` or `require('m')(opts)`.
+            let tail = tail.trim_start().strip_prefix(')').map(str::trim_start);
+            if tail.is_some_and(|t| t.is_empty() || t.starts_with([';', ',', '\n'])) {
+                return Some(spec.to_string());
+            }
+            continue;
+        }
+        let star = before
+            .strip_suffix("as")
+            .is_some_and(|b| b.trim_end().ends_with('*'));
+        let default = before
+            .strip_suffix("import")
+            .is_some_and(|b| !b.ends_with(is_ident_char))
+            && (after.starts_with("from") || after.starts_with(','));
+        if star || default {
+            return import_spec_at(text, i);
+        }
+    }
+    None
+}
+
+/// Whether a JS/TS file is a module, whose top-level names other files can't see unless it
+/// exports them: it imports or exports something, or is a test file (each runs as its own
+/// module).
+fn is_module(path: &str, text: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    if path.contains("__tests__/")
+        || file.contains(".test.")
+        || file.contains(".spec.")
+        || [".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte"]
+            .iter()
+            .any(|e| file.ends_with(e))
+    {
+        return true;
+    }
+    text.contains("require(")
+        || word_at(text, "exports").next().is_some()
+        || text.lines().any(|l| {
+            let l = l.trim_start();
+            ["import ", "import{", "export "]
+                .iter()
+                .any(|k| l.starts_with(k))
+        })
+}
+
+/// Whether `text` may export `name` (or put it on a global): some `export` statement,
+/// `module.exports` / `exports.x` assignment or `window.name` mentions it. Errs toward yes.
+fn exports_name(text: &str, name: &str) -> bool {
+    if ["window.", "global.", "globalThis.", "self."]
+        .iter()
+        .any(|g| word_at(text, name).any(|i| text[..i].ends_with(g)))
+    {
+        return true;
+    }
+    ["export", "exports"].iter().any(|kw| {
+        word_at(text, kw).any(|i| {
+            // The statement: to the end of the line, or past it while braces are open
+            // (`export {\n a,\n b }`, `module.exports = {\n ... }`).
+            let rest = &text[i + kw.len()..];
+            let head = rest.trim_start();
+            let decl = [
+                "function",
+                "class",
+                "async",
+                "default function",
+                "default class",
+            ]
+            .iter()
+            .any(|d| head.starts_with(d));
+            let mut depth = 0i32;
+            let mut end = rest.len();
+            for (j, c) in rest.char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    '\n' if depth <= 0 || decl => {
+                        end = j;
+                        break;
+                    }
+                    ';' if depth <= 0 => {
+                        end = j;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            word_at(&rest[..end], name).next().is_some()
+        })
+    })
 }
 
 /// For a barrel file (`index.js` re-exporting with `export * from './x'`, `export { X } from`
@@ -327,6 +568,11 @@ fn import_spec(text: &str, line: usize, col: usize) -> Option<String> {
         .sum::<usize>()
         + col
         - 1;
+    import_spec_at(text, start)
+}
+
+/// The module string of the import or require statement holding byte `start`.
+fn import_spec_at(text: &str, start: usize) -> Option<String> {
     let rest = text.get(start..)?;
     let mut end = rest.len().min(2000);
     for stop in [";", "\nimport ", "\nexport ", "\nconst ", "\nlet ", "\n\n"] {
@@ -357,7 +603,7 @@ type PathAlias = (String, Vec<String>);
 
 /// Module resolution for one query: tsconfig/jsconfig `paths` and `baseUrl`, and the
 /// package.json dependencies seen so far (by directory).
-struct Resolve<'a> {
+pub(crate) struct Resolve<'a> {
     idx: &'a Index,
     root: &'a Path,
     /// Directory `paths` targets are relative to, and the patterns (`@/*` -> `./src/*`).
@@ -367,7 +613,7 @@ struct Resolve<'a> {
 }
 
 impl<'a> Resolve<'a> {
-    fn new(idx: &'a Index, root: &'a Path) -> Self {
+    pub(crate) fn new(idx: &'a Index, root: &'a Path) -> Self {
         let mut r = Resolve {
             idx,
             root,
@@ -805,6 +1051,9 @@ pub fn format_impact(report: &[Impacted], rev: &str) -> String {
             d.callers.len(),
             untouched
         );
+        if let Some(n) = &d.note {
+            let _ = writeln!(out, "    note: {n}");
+        }
         for c in &d.callers {
             let within = c.within.as_deref().unwrap_or("<top level>");
             let mark = if c.changed { " (changed)" } else { "" };
@@ -813,4 +1062,52 @@ pub fn format_impact(report: &[Impacted], rev: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn namespace_bindings() {
+        let t = "const a = require('./a');\nlet b = require(\"./b\").sub;\nimport * as c from './c';\nimport d, { x } from './d';\nimport e = require('./e');\nconst f = g(require('./f'));\n";
+        assert_eq!(namespace_spec(t, "a").as_deref(), Some("./a"));
+        assert_eq!(namespace_spec(t, "b"), None);
+        assert_eq!(namespace_spec(t, "c").as_deref(), Some("./c"));
+        assert_eq!(namespace_spec(t, "d").as_deref(), Some("./d"));
+        assert_eq!(namespace_spec(t, "e").as_deref(), Some("./e"));
+        assert_eq!(namespace_spec(t, "f"), None);
+        assert_eq!(namespace_spec(t, "x"), None);
+        assert!(receiver_is("a.run()", 2, "a"));
+        assert!(receiver_is("a?.run()", 3, "a"));
+        assert!(!receiver_is("o.a.run()", 4, "a"));
+        assert!(!receiver_is("ba.run()", 3, "a"));
+    }
+
+    #[test]
+    fn exported_names() {
+        let yes = [
+            "export function run() {}",
+            "export { a,\n  run }",
+            "export default run;",
+            "module.exports = {\n  search,\n  run,\n};",
+            "exports.run = run;",
+            "module.exports.run = () => 1;",
+            "window.run = run;",
+        ];
+        for t in yes {
+            assert!(exports_name(t, "run"), "{t}");
+        }
+        let no = [
+            "function run() {}\nmodule.exports = { other };",
+            "export function other() {\n  run();\n}",
+            "export * from './x';\nfunction run() {}",
+        ];
+        for t in no {
+            assert!(!exports_name(t, "run"), "{t}");
+        }
+        assert!(is_module("test/a.test.js", "function run() {}"));
+        assert!(!is_module("lib/a.js", "function run() {}"));
+        assert!(is_module("lib/a.js", "import x from 'y';"));
+    }
 }
