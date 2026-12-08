@@ -261,38 +261,75 @@ pub(crate) fn scope_refs(
         .count();
     hits.retain(|h| h.def.as_deref().is_none_or(|d| d == scope || d == "?"));
     let dropped = before - hits.len() - external;
-    // A definition its module doesn't export can't be reached by name from another file.
+    // Where the scope file's own definitions of `name` can be reached by name. A method (of a
+    // class, or an object literal: nested in another definition) is reached as a member; a
+    // function or variable declared inside a function or callback only within it.
     let mut local = 0;
+    let mut hidden = 0;
     if is_js(scope)
         && let Ok(text) = std::fs::read_to_string(r.root.join(scope))
-        && is_module(scope, &text)
-        && !exports_name(&text, name)
     {
-        // Member accesses (`api.list()`) can't reach it either, unless the file hands it out
-        // as a value (`const api = { list }`) or it is a method (of a class or an object
-        // literal: nested in another definition).
         let file = &idx.files[scope];
-        let nested = |d: &Sym| {
-            d.container.is_some()
-                || file.definitions().any(|o| {
-                    (o.line, o.col) != (d.line, d.col)
-                        && o.start_line <= d.start_line
-                        && d.end_line <= o.end_line
-                        && (o.start_line, o.start_col) <= (d.start_line, d.start_col)
-                        && (d.end_line, d.end_col) <= (o.end_line, o.end_col)
-                })
+        let span = |d: &Sym| ((d.start_line, d.start_col), (d.end_line, d.end_col));
+        let within = |outer: &Sym, inner: &Sym| {
+            (outer.line, outer.col) != (inner.line, inner.col)
+                && span(outer).0 <= span(inner).0
+                && span(inner).1 <= span(outer).1
         };
-        let escapes = idx
+        let mut method = false;
+        let mut top = false;
+        let mut regions = Vec::new();
+        for d in idx
             .named(name)
-            .any(|(p, s)| p == scope && (s.role == Role::Def && nested(&s) || s.kind == "value"));
-        let n = hits.len();
-        hits.retain(|h| {
-            h.path == scope
-                || !is_js(&h.path)
-                || (h.member && escapes)
-                || h.def.as_deref() == Some(scope)
-        });
-        local = n - hits.len();
+            .filter(|(p, s)| *p == scope && s.role == Role::Def)
+            .map(|(_, s)| s)
+        {
+            if d.container.is_some()
+                || d.kind == "method"
+                || file
+                    .definitions()
+                    .any(|o| within(&o, &d) && o.kind == "constant")
+            {
+                method = true;
+                continue;
+            }
+            match file
+                .scopes()
+                .filter(|o| within(o, &d))
+                .min_by_key(|o| (o.end_line - o.start_line, o.end_col))
+            {
+                Some(o) => regions.push(span(&o)),
+                None => top = true,
+            }
+        }
+        let visible = |line: usize, col: usize| {
+            let at = (line, col.saturating_sub(1));
+            top || regions.iter().any(|(a, b)| *a <= at && at <= *b)
+        };
+        // A bare use outside every block declaring it is some other variable (`let trip`
+        // in another test).
+        if !top && !method && !regions.is_empty() {
+            let n = hits.len();
+            hits.retain(|h| h.path != scope || h.member || visible(h.line, h.col));
+            hidden = n - hits.len();
+        }
+        // A definition its module doesn't export (or one inside a block, which no module can
+        // export) can't be reached by name from another file. Member accesses (`api.list()`)
+        // can't reach it either, unless it is a method or the file hands it out as a value
+        // (`const api = { list }`) where it is visible.
+        if !method && (!top || (is_module(scope, &text) && !exports_name(&text, name))) {
+            let escapes = idx.named(name).any(|(p, s)| {
+                p == scope && s.role == Role::Ref && s.kind == "value" && visible(s.line, s.col)
+            });
+            let n = hits.len();
+            hits.retain(|h| {
+                h.path == scope
+                    || !is_js(&h.path)
+                    || (h.member && escapes)
+                    || h.def.as_deref() == Some(scope)
+            });
+            local = n - hits.len();
+        }
     }
     let unbound = hits
         .iter()
@@ -310,6 +347,11 @@ pub(crate) fn scope_refs(
     if local > 0 {
         note.push(format!(
             "{local} in other files dropped: {scope} does not export {name}"
+        ));
+    }
+    if hidden > 0 {
+        note.push(format!(
+            "{hidden} in {scope} outside the block declaring {name} dropped"
         ));
     }
     if unbound > 0 && homes.len() > 1 {

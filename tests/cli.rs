@@ -600,3 +600,43 @@ fn locals_destructured_requires_and_top_level_variables() {
     assert!(out.contains("function list  (1 refs"), "{out}");
     assert!(out.contains("2 in other files dropped"), "{out}");
 }
+
+/// Issue #19: a helper declared inside one block, and an unrelated `let` of the same name in
+/// another block of the same file.
+#[test]
+fn block_local_definition_is_only_visible_in_its_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    run(p, "git", &["init", "-q"]);
+    fs::create_dir_all(p.join("test")).unwrap();
+    fs::create_dir_all(p.join("app")).unwrap();
+    fs::write(
+        p.join("test/t.test.js"),
+        "describe(\"a\", () => {\n  it(\"x\", () => {\n    let trip = make();\n    send(trip);\n  });\n});\n\ndescribe(\"b\", () => {\n  const trip = day => make(day);\n  test(\"y\", () => trip(1));\n});\n",
+    )
+    .unwrap();
+    fs::write(
+        p.join("app/fields.js"),
+        "const modelFields = { trip: [\"id\"] };\nmodule.exports = { TRIP: modelFields.trip };\n",
+    )
+    .unwrap();
+    commit(p);
+    let out = aindex(p, &["refs", "test/t.test.js:trip"]);
+    assert_eq!(
+        out,
+        "test/t.test.js [def test/t.test.js]\n  10:19 call in describe callback | test(\"y\", () => trip(1));\n"
+    );
+    fs::write(
+        p.join("test/t.test.js"),
+        fs::read_to_string(p.join("test/t.test.js"))
+            .unwrap()
+            .replace("make(day)", "make(day, 1)"),
+    )
+    .unwrap();
+    let out = aindex(p, &["impact"]);
+    assert!(out.contains("function trip  (1 refs"), "{out}");
+    assert!(
+        out.contains("outside the block declaring trip dropped"),
+        "{out}"
+    );
+}
