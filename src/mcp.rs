@@ -140,6 +140,9 @@ pub struct Aindex {
     index: Arc<Mutex<Option<Arc<Index>>>>,
     saves: Arc<Saves>,
     notes: Arc<Notes>,
+    /// Which words each file contains, so the text check reads only the files that may
+    /// contain the name.
+    words: Arc<text::Cache>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -151,6 +154,7 @@ impl Aindex {
             index: Arc::default(),
             saves: Arc::default(),
             notes: Arc::default(),
+            words: Arc::default(),
             tool_router: Self::tool_router(),
         }
     }
@@ -392,7 +396,10 @@ fn format_callers<'s>(
         ));
     }
     if !complete {
-        out.push_str("  (text checks stopped early in this large repository; grep to confirm)\n");
+        out.push_str(
+            "  (the text search was incomplete, so a missing `text:` line proves nothing; \
+             grep to confirm)\n",
+        );
     }
     out
 }
@@ -445,7 +452,8 @@ fn by_file(lines: &[&text::Line]) -> String {
 fn format_text_check(
     word: &str,
     lines: &[&text::Line],
-    complete: bool,
+    // Files searched, and whether it ran out of time, when the search is incomplete.
+    stopped: Option<(usize, bool)>,
     covered: &HashSet<(String, usize)>,
     cut: bool,
 ) -> String {
@@ -454,6 +462,7 @@ fn format_text_check(
         .copied()
         .filter(|l| !covered.contains(&(l.path.clone(), l.line)))
         .partition(|l| is_import(&l.code));
+    let complete = stopped.is_none();
     if complete && imports.is_empty() && other.is_empty() {
         return format!(
             "text check: no other line in the repository contains the word `{word}` \
@@ -472,9 +481,17 @@ fn format_text_check(
             imports.len() + other.len()
         )
     } else {
+        let (searched, timed_out) = stopped.unwrap_or_default();
         format!(
-            "text check: stopped early (large repository) after {} other lines containing \
-             `{word}`; grep to see them all",
+            "text check: {} after searching {searched} files, with {} other lines \
+             containing `{word}`; grep to see them all",
+            if timed_out {
+                "stopped at its 3 s limit (files it has not seen since aindex started, or \
+                 that changed since, are read in full; others only if they may contain the \
+                 word, so a retry usually gets further)"
+            } else {
+                "incomplete (some files or folders could not be read)"
+            },
             imports.len() + other.len()
         )
     };
@@ -523,6 +540,7 @@ impl Aindex {
         &self,
         Parameters(args): Parameters<SymbolArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let cache = self.words.clone();
         self.with_index(move |root, idx| {
             let defs = query::defs(idx, &args.name);
             let (refs, _) = query::find_refs(idx, root, &args.name);
@@ -541,7 +559,7 @@ impl Aindex {
                     words.push(&c.def.name);
                 }
             }
-            let scan = text::search(root, &words);
+            let scan = text::search(root, &words, &cache);
             let lines_for = |w: &str| -> Vec<&text::Line> {
                 let i = words.iter().position(|x| *x == w);
                 scan.lines.iter().filter(|l| Some(l.word) == i).collect()
@@ -577,7 +595,7 @@ impl Aindex {
             out.push_str(&format_text_check(
                 word,
                 &lines_for(word),
-                scan.complete,
+                (!scan.complete).then_some((scan.searched, scan.timed_out)),
                 &covered,
                 cut,
             ));
@@ -763,9 +781,13 @@ pub fn serve(root: PathBuf, enabled: bool) -> Result<()> {
         .enable_all()
         .build()?;
     rt.block_on(async {
-        let service = Aindex::new(root, enabled)
-            .serve(rmcp::transport::stdio())
-            .await?;
+        let server = Aindex::new(root, enabled);
+        if enabled {
+            // Learn which words each file holds before the first lookup needs it.
+            let (root, cache) = (server.root.clone(), server.words.clone());
+            std::thread::spawn(move || text::warm(&root, &cache));
+        }
+        let service = server.serve(rmcp::transport::stdio()).await?;
         service.waiting().await?;
         Ok(())
     })
